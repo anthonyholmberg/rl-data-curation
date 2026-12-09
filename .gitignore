@@ -1,0 +1,13 @@
+# Everything a campaign or a run produces (on /shared, next to the code)
+data/
+logs/
+checkpoints/
+models/
+outputs/
+
+# Your cluster's layout (copy cluster/cluster.env.example)
+cluster/cluster.env
+
+__pycache__/
+*.pyc
+*.out

@@ -1,0 +1,23 @@
+# math_v1's measurements, selected for groups of 16 answers (for a run with rollout.n = 16, e.g. on Leonardo).
+# Everything not set here is math_v1's; no new measuring. Files: data/curation/math_v1/selections/g16/.
+#
+#   cluster/in_container.sh python -m curate estimate curate/configs/math_v1_g16.yaml   # learning signal at G = 16
+#   cluster/in_container.sh python -m curate select   curate/configs/math_v1_g16.yaml
+#   cluster/in_container.sh python -m curate scaling  curate/configs/math_v1_g16.yaml   # check on the C32 answers
+#
+# 200-step comparison on the GB10s (Dec 2026): 12 problems x 16 answers per step, the same 192 answers as
+# 24 x 8, so a step costs about what it did in the 60-step runs (docs/results/math_v1.md).
+base: math_v1.yaml
+
+target: {group_size: 16}
+
+select:
+  variant: g16
+  # At G = 16 a problem solved 1 time in 30 still gives a mixed group 40% of the time (1 - 0.967^16), and one
+  # solved 19 times in 20 does 56% of the time: the band widens on both sides; min_signal (0.4) still decides.
+  band: [0.03, 0.95]
+  heldout_size: 500        # larger test sets: two evaluations of one model differ by ~1.5 points, not ~3 (128)
+  heldout_pool_size: 500   # neutral held-out set from the whole pool (doesn't favour the curated run)
+
+test_sets:
+  per_set: 500             # MATH-500: all of it; GSM8K: 500 of the 1,319 test problems

@@ -1,0 +1,24 @@
+# Smoke test of the whole pipeline on the cluster: 2 small sources, 300 problems, one node, ~1 h.
+# Checks the plumbing (downloads, Slurm array, vLLM, reward, resume) and measures answers/hour, which sizes
+# the real campaign (report.md, "Compute"). Same prompt and sampling as math_v1.
+name: smoke
+model: /shared/$USER/models/Prelude-SFT-Propella-Excellent-v0.2
+sampling: {temperature: 1.0, top_p: 1.0, max_tokens: 4096}
+target: {group_size: 8}
+sources:
+  - {name: dapo, path: open-r1/DAPO-Math-17k-Processed, config: en, problem: prompt, answer: solution,
+     max_problems: 150}
+  - {name: deepmath, path: zwhe99/DeepMath-103K, problem: question, answer: final_answer, meta: [difficulty, topic],
+     difficulty: {field: difficulty, kind: level}, max_problems: 150, strata: 3}
+decontaminate:
+  sets:
+    - {name: math500, path: HuggingFaceH4/MATH-500, split: test, fields: [problem]}
+    - {name: aime24, path: HuggingFaceH4/aime_2024, split: train, fields: [problem]}
+stage_a: {n: 4}
+stage_b: {n: 8, min_band_prob: 0.25}
+select: {target_size: 100, heldout_size: 32}
+measure: {shard_problems: 150, chunk_problems: 50, max_nodes: 1, time: "02:00:00"}
+test_sets:
+  per_set: 32
+  sets:
+    - {name: math500, path: HuggingFaceH4/MATH-500, split: test, problem: problem, answer: answer, verifier: math}

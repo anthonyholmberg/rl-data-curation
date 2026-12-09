@@ -1,0 +1,156 @@
+# Math campaign for Prelude-SFT-Propella-Excellent-v0.2: ~34k candidate problems from 7 sources, measured in
+# two stages, selected for the learning signal at groups of 8. Defaults and the meaning of every key:
+# curate/config.py and docs/configuration.md; source entries: curate/sources.py. Results: docs/results/math_v1.md.
+#
+# Sizes are a first guess: run curate/configs/smoke.yaml first and read the measured answers/hour (report,
+# "Compute") before measuring all of this. Stage A here is ~34k problems x 4 answers.
+#
+# Dataset facts below are from the dataset cards (Dec 2026); a field that changed upstream fails loudly at
+# `pool` with the dataset's actual columns. Licenses: check before training a released model on the data.
+name: math_v1
+model: /shared/$USER/models/Prelude-SFT-Propella-Excellent-v0.2
+
+# Must match the run the data is for (Leonardo): prompt, chat template, temperature, answer-length cap.
+prompt:
+  instruction: "Solve the following math problem. Explain your reasoning and put the final answer in \\boxed{}.\n\n"
+  chat_template_kwargs: {enable_thinking: false}
+  max_prompt_tokens: 1024
+sampling: {temperature: 1.0, top_p: 1.0, max_tokens: 4096}
+target: {group_size: 8}
+
+# Order matters: when two sources have the same problem, the earlier one keeps it.
+sources:
+  # Integer answers only (the most reliable reward), competition level. 17.9k unique problems; the original
+  # BytedTsinghua-SIA/DAPO-Math-17k repeats each ~100x, this processed copy is deduplicated. English subset.
+  - name: dapo
+    path: open-r1/DAPO-Math-17k-Processed
+    config: en
+    problem: prompt
+    answer: solution
+    max_problems: 4000
+
+  # AIME (1984-2023), AMC (before 2023), Omni-MATH, STILL. MIT.
+  - name: deepscaler
+    path: agentica-org/DeepScaleR-Preview-Dataset
+    problem: problem
+    answer: answer
+    max_problems: 4000
+
+  # 103k harder problems (difficulty mostly 5-9), decontaminated, "reliably verifiable" answers. MIT.
+  # Downloads the three R1 solutions per problem too (a few GB, once).
+  - name: deepmath
+    path: zwhe99/DeepMath-103K
+    problem: question
+    answer: final_answer
+    meta: [difficulty, topic]
+    difficulty: {field: difficulty, kind: level}
+    max_problems: 6000
+    strata: 5
+
+  # 251k problems with Llama-3.1-8B's solve rate (64 samples). Multiple choice, yes/no, proofs and multi-part
+  # questions already removed. Gated: accept the terms on Hugging Face, token in ~/.hf_token. Apache-2.0.
+  # GSM8k left out (Prelude solves 90% and has likely seen it).
+  - name: big_math
+    path: SynthLabsAI/Big-Math-RL-Verified
+    problem: problem
+    answer: answer
+    meta: [source, domain, llama8b_solve_rate]
+    difficulty: {field: llama8b_solve_rate, kind: solve_rate}
+    where: {source: {not_in: [GSM8k]}}
+    load_cap: 120000
+    max_problems: 8000
+    strata: 5
+
+  # 53k problems with DeepSeek-R1-Distill-Qwen-7B's pass rate ("k/8"; a much stronger reasoner than Prelude,
+  # so "8/8" there is not easy here). Apache-2.0.
+  - name: polaris
+    path: POLARIS-Project/Polaris-Dataset-53K
+    problem: problem
+    answer: answer
+    meta: [difficulty]
+    difficulty: {field: difficulty, kind: solve_rate}
+    max_problems: 4000
+    strata: 4
+
+  # MATH training set, levels 3-5; answer = last \boxed{} of the solution. Likely in some SFT data: the
+  # report's "####"/pass-rate columns show whether Prelude has seen it.
+  - name: math
+    path: DigitalLearningGmbH/MATH-lighteval
+    problem: problem
+    answer: solution
+    answer_from: boxed
+    meta: [level, type]
+    difficulty: {field: level, kind: level}
+    where: {level: {in: [Level 3, Level 4, Level 5]}}
+    max_problems: 3000
+    strata: 3
+
+  # NuminaMath-1.5 problems that R1 solved (verified with Math Verify / Llama-70B judge). Apache-2.0.
+  - name: openr1
+    path: open-r1/OpenR1-Math-220k
+    config: default
+    problem: problem
+    answer: answer
+    meta: [problem_type, source, correctness_count]
+    where: {question_type: math-word-problem}
+    max_problems: 4000
+
+  # Optional, off by default:
+  # - nvidia/AceReason-Math (problem, answer; 49.6k; CC BY 4.0): mostly NuminaMath + DeepScaleR, so largely
+  #   duplicates of the sources above; dedup keeps the earlier copy.
+  # - AI-MO/NuminaMath-1.5 (896k; filter question_type: math-word-problem, problem_is_valid/solution_is_valid:
+  #   "Yes", answer not proof/notfound). Big; set load_cap.
+  # - Multilingual: apple/ml-macereason-math (GitHub, JSONL per language; 14 languages incl. de, fr, es, it, pt;
+  #   fields problem, solution) is CC BY-NC-ND 4.0, so not usable for a released model without clearing that.
+  - name: acereason
+    enabled: false
+    path: nvidia/AceReason-Math
+    problem: problem
+    answer: answer
+    max_problems: 4000
+
+decontaminate:
+  ngram: 13
+  near_threshold: 0.5
+  evalsets:   # evaluation problems that must not be trained on; add the project's own eval suite here
+    - {name: gsm8k_test, path: openai/gsm8k, config: main, split: test, fields: [question]}
+    - {name: math500, path: HuggingFaceH4/MATH-500, split: test, fields: [problem]}
+    - {name: aime24, path: HuggingFaceH4/aime_2024, split: train, fields: [problem]}
+    - {name: aime25, path: MathArena/aime_2025, split: train, fields: [problem]}
+    - {name: amc23, path: math-ai/amc23, split: test, fields: [question, problem]}
+    - {name: gsm_symbolic, path: apple/GSM-Symbolic, config: main, split: test, fields: [question]}
+    - {name: gsm_symbolic_p1, path: apple/GSM-Symbolic, config: p1, split: test, fields: [question]}
+    - {name: gsm_symbolic_p2, path: apple/GSM-Symbolic, config: p2, split: test, fields: [question]}
+    - {name: mgsm_en, path: juletxara/mgsm, config: en, split: test, fields: [question]}
+    - {name: olympiadbench, path: Hothan/OlympiadBench, config: OE_TO_maths_en_COMP, split: train, fields: [question]}
+    - {name: minerva, path: math-ai/minervamath, split: test, fields: [question, problem]}
+    # A local file works too (kind: parquet, path: /shared/..., fields: [column or nested.0.field]). math_v1 was
+    # also decontaminated against a local copy of the INTELLECT-3 test set, left out here.
+
+stage_a: {n: 4}
+# Smoke campaign (Dec 2026): with 4 answers nothing falls below min_band_prob, so max_problems is the budget.
+# Of the 0/4 problems, a third were learnable after 8 more answers: worth measuring. Of the 4/4 ones about
+# half turned mixed, but near p = 0.9, which the selection hardly uses (skip_all_right).
+stage_b: {n: 8, band: [0.05, 0.9], min_band_prob: 0.25, max_problems: 15000, skip_all_right: true}
+
+select:
+  target_size: 8000
+  heldout_size: 256
+  band: [0.05, 0.9]
+  min_signal: 0.4
+  max_source_share: 0.35
+  bin_edges: [0.0, 0.25, 0.5, 0.75, 1.0]
+  bin_shares: [0.3, 0.3, 0.25, 0.15]   # lean towards harder problems: more room to improve
+
+measure:
+  max_num_seqs: 512        # vLLM's default is 256; the 72 GB KV cache has room (smoke run, Dec 2026)
+  shard_problems: 2000
+  max_nodes: 3
+  time: "06:00:00"
+
+test_sets:
+  per_set: 128
+  sets:   # same entry format as sources, plus the reward's verifier
+    - {name: math500, path: HuggingFaceH4/MATH-500, split: test, problem: problem, answer: answer, verifier: math}
+    - {name: gsm8k, path: openai/gsm8k, config: main, split: test, problem: question, answer: answer,
+       answer_from: gsm8k, verifier: gsm8k}
