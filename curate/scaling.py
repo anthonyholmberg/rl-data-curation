@@ -91,7 +91,7 @@ def group_shares(n: int, c: int, g: int) -> tuple[float, float, float]:
     """(all wrong, mixed, all right) for a group of g drawn without replacement from n answers, c right."""
     total = comb(n, g)
     wrong, right = comb(n - c, g) / total, comb(c, g) / total
-    return wrong, 1 - wrong - right, right
+    return wrong, max(0.0, 1 - wrong - right), right
 
 
 def scaling(cfg: dict, answers: int | None = None) -> dict:
