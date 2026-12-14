@@ -20,13 +20,15 @@ import random
 from collections import Counter, defaultdict
 
 from .common import read_parquet, write_json, write_parquet
-from .config import seldir, workdir
+from .config import pooldir, seldir
 
 
 def _with_meta(r: dict, st: dict, split: str) -> dict:
     r = json.loads(json.dumps(r))
     meta = json.loads(r["extra_info"]["meta"])
     meta.update({k: st.get(k) for k in ("right", "n", "mean", "signal", "p_band", "mean_tokens")})
+    if st.get("signal_raw") is not None:   # multiple choice: the uncorrected values (training sees raw groups)
+        meta.update(mean_raw=st["mean_raw"], signal_raw=st["signal_raw"])
     r["extra_info"]["meta"] = json.dumps(meta, ensure_ascii=False, default=str)
     r["extra_info"]["split"] = split
     return r
@@ -36,9 +38,9 @@ def select(cfg: dict) -> dict:
     wd = seldir(cfg)
     est_path = wd / "estimates.parquet"
     if not est_path.exists():
-        raise SystemExit(f"no {est_path}: run `python -m curate estimate {cfg['config_path']}` first")
+        raise SystemExit(f"no {est_path}: run `bin/curate estimate {cfg['config_path']}` first")
     est = {st["uid"]: st for st in read_parquet(est_path)}
-    pool = {r["extra_info"]["uid"]: r for r in read_parquet(workdir(cfg) / "pool.parquet")}
+    pool = {r["extra_info"]["uid"]: r for r in read_parquet(pooldir(cfg) / "pool.parquet")}
     sc = cfg["select"]
     lo, hi = sc["band"]
     rng = random.Random(cfg["seed"])

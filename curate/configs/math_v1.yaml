@@ -2,13 +2,13 @@
 # two stages, selected for the learning signal at groups of 8. Defaults and the meaning of every key:
 # curate/config.py and docs/configuration.md; source entries: curate/sources.py. Results: docs/results/math_v1.md.
 #
-# Sizes are a first guess: run curate/configs/smoke.yaml first and read the measured answers/hour (report,
-# "Compute") before measuring all of this. Stage A here is ~34k problems x 4 answers.
+# Sizes are a first guess: run curate/configs/smoke_math.yaml first and read the measured answers per GPU-hour
+# (report, "Compute") before measuring all of this. Stage A here is ~34k problems x 4 answers.
 #
 # Dataset facts below are from the dataset cards (Dec 2026); a field that changed upstream fails loudly at
 # `pool` with the dataset's actual columns. Licenses: check before training a released model on the data.
 name: math_v1
-model: /shared/$USER/models/Prelude-SFT-Propella-Excellent-v0.2
+model: prelude-9b          # models/prelude-9b.yaml; another model: --model <profile>
 
 # Must match the run the data is for (Leonardo): prompt, chat template, temperature, answer-length cap.
 prompt:
@@ -143,10 +143,8 @@ select:
   bin_shares: [0.3, 0.3, 0.25, 0.15]   # lean towards harder problems: more room to improve
 
 measure:
-  max_num_seqs: 512        # vLLM's default is 256; the 72 GB KV cache has room (smoke run, Dec 2026)
-  shard_problems: 2000
-  max_nodes: 3
-  time: "06:00:00"
+  shard_problems: 2000     # problems per task. Hardware settings (answers at once, time limit, tasks at once):
+                           # sites/<site>/site.yaml
 
 test_sets:
   per_set: 128

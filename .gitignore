@@ -1,12 +1,13 @@
-# Everything a campaign or a run produces (on /shared, next to the code)
+# Everything a campaign or a run produces (next to the code, on the cluster's shared file system)
 data/
 logs/
 checkpoints/
-models/
 outputs/
+# (models/ holds model profiles, tracked; the checkpoints themselves live in the site's paths.models)
 
-# Your cluster's layout (copy cluster/cluster.env.example)
-cluster/cluster.env
+# Which site this checkout is on (echo <site> > site.local), and the GB10 nodes' layout
+site.local
+sites/gb10/cluster.env
 
 __pycache__/
 *.pyc

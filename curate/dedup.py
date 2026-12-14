@@ -7,10 +7,13 @@
   NuminaMath and OpenR1 also carry), usually reworded slightly;
 - contamination: a problem sharing any `ngram`-word sequence with an evaluation problem, or a near duplicate
   of one, is dropped.
-Hashes use crc32, not Python's hash(), so results are the same in every run.
+Hashes are fixed functions, not Python's hash(), so results are the same in every run. The contamination n-grams
+use 64-bit hashes (blake2b): with crc32's 32 bits, a few million evaluation n-grams made ~0.06% of all other
+n-grams match by chance, so a long problem (a question with ten options: ~100 n-grams) was flagged ~6% of the time.
 """
 from __future__ import annotations
 
+import hashlib
 import zlib
 from collections import defaultdict
 
@@ -81,6 +84,10 @@ def dedup(cands: list[dict], cfg: dict) -> tuple[list[dict], dict]:
     return kept, dict(dropped)
 
 
+def _h64(s: str) -> int:
+    return int.from_bytes(hashlib.blake2b(s.encode(), digest_size=8).digest(), "little")
+
+
 class Decontaminator:
     def __init__(self, eval_problems: list[str], cfg: dict):
         d, dd = cfg["decontaminate"], cfg["dedup"]
@@ -100,7 +107,7 @@ class Decontaminator:
 
     def _grams(self, norm: str) -> set[int]:
         w = norm.split()
-        return {zlib.crc32(" ".join(w[i:i + self.n]).encode()) for i in range(len(w) - self.n + 1)}
+        return {_h64(" ".join(w[i:i + self.n])) for i in range(len(w) - self.n + 1)}
 
     def reason(self, norm: str, sig: np.ndarray | None = None) -> str | None:
         """Why a problem counts as contaminated (exact, ngram, near), or None."""

@@ -1,0 +1,82 @@
+#!/bin/bash
+# The one entry point, on every cluster: runs pipeline commands in the site's runtime and GPU stages as jobs.
+#
+#   bin/curate [--site S] <command> <campaign.yaml> [--model M] [options]
+#
+#   submit-measure <campaign> <stage> [--model M] [--max-tasks N] [--time T] [--fake]
+#                        measure stage A, B or C<N> as scheduler jobs (one task = one vLLM instance)
+#   doctor [<campaign>] [--model M] [--gpu]
+#                        check the site (runtime, folders, reward; with a campaign the model and data);
+#                        --gpu also submits a short job that checks the GPUs and runs vLLM
+#   shell                a shell in the site's runtime
+#   run <cmd...>         any command in the site's runtime (e.g. bin/curate run python3 tests/test_curate.py)
+#   <command> ...        any `python -m curate` command, run in the site's runtime:
+#                        fetch, pool, freeze, status, plan-b, estimate, rescore, select, report, compare-models,
+#                        plan-c, scaling, test-sets, compare, compact, migrate   (python -m curate --help)
+#
+# The site: --site, else $CURATE_SITE, else the first line of site.local in the repo (not tracked by git:
+# `echo gb10 > site.local` once per checkout). Sites: sites/*/ (sites/README.md explains how to add one).
+set -euo pipefail
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck disable=SC1091
+source "$REPO/sites/lib.sh"
+
+SITE=${CURATE_SITE:-}
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --site) SITE=$2; shift 2 ;;
+    --site=*) SITE=${1#--site=}; shift ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+set -- "${args[@]+"${args[@]}"}"
+if [ -z "$SITE" ] && [ -f "$REPO/site.local" ]; then SITE=$(head -n1 "$REPO/site.local" | tr -d '[:space:]'); fi
+if [ $# -eq 0 ] || [ "$1" = -h ] || [ "$1" = --help ] || [ "$1" = help ]; then
+  sed -n '2,20p' "$0"
+  exit 0
+fi
+[ -n "$SITE" ] || die "which cluster? bin/curate --site <site> ..., or once per checkout: echo <site> > site.local (sites: $(cd "$REPO/sites" && ls -d */ | tr -d / | grep -v runtimes | tr '\n' ' '))"
+curate_site_load "$SITE"
+
+cmd=$1
+shift
+case "$cmd" in
+  submit-measure)
+    [ $# -ge 2 ] || die "usage: bin/curate submit-measure <campaign> <stage> [--model M] [--max-tasks N] [--time T] [--fake]"
+    campaign=$1 stage=$2
+    shift 2
+    out=$(rt_cpu python3 -m curate submit measure "$campaign" --stage "$stage" --site "$SITE" "$@") \
+      || { echo "$out"; exit 1; }
+    grep -v '^SUBMIT=' <<<"$out" || true
+    path=$(sed -n 's/^SUBMIT=//p' <<<"$out")
+    [ -z "$path" ] && exit 0
+    bash "$path"
+    echo "Progress: bin/curate status $campaign${CURATE_MODEL:+ --model $CURATE_MODEL}"
+    ;;
+  doctor)
+    gpu=0
+    dargs=()
+    for a in "$@"; do if [ "$a" = --gpu ]; then gpu=1; else dargs+=("$a"); fi; done
+    echo "host: site $SITE, runtime $RUNTIME"
+    case "$RUNTIME" in
+      docker) command -v docker >/dev/null && echo "  ok    docker" || die "docker not found" ;;
+      apptainer) command -v "${APPTAINER:-apptainer}" >/dev/null && echo "  ok    ${APPTAINER:-apptainer}" || die "${APPTAINER:-apptainer} not found" ;;
+    esac
+    if grep -q '^scheduler: *slurm' "$SITE_DIR/site.yaml"; then
+      command -v sbatch >/dev/null && echo "  ok    sbatch" || echo "  FAIL  sbatch not found (scheduler: slurm)"
+    fi
+    rc=0
+    rt_cpu python3 -m curate doctor "${dargs[@]+"${dargs[@]}"}" --site "$SITE" || rc=$?
+    if [ "$gpu" = 1 ]; then
+      [ ${#dargs[@]} -gt 0 ] || die "doctor --gpu needs a campaign (for the model and its settings)"
+      out=$(rt_cpu python3 -m curate submit doctor "${dargs[@]}" --site "$SITE") || { echo "$out"; exit 1; }
+      grep -v '^SUBMIT=' <<<"$out" || true
+      bash "$(sed -n 's/^SUBMIT=//p' <<<"$out")"
+    fi
+    exit "$rc"
+    ;;
+  shell) rt_cpu bash ;;
+  run) rt_cpu "$@" ;;
+  *) rt_cpu python3 -m curate "$cmd" "$@" --site "$SITE" ;;
+esac

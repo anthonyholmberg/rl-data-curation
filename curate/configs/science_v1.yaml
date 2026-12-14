@@ -1,0 +1,147 @@
+# First science campaign for Prelude 9B: 34k candidate problems, measured in two stages, selected for the learning
+# signal at groups of 8. Sources as decided from smoke_science (Dec 2026): numbers with units from WebInstruct physics
+# and chemistry, WildSci's 10-option questions. Left out (enabled: false, kept for reference): WebInstruct
+# expressions (pass rate 0.10, a third of the references unreadable, the reward misses some right answers),
+# biology/engineering (pass rate 0.09), WebInstruct's own multiple choice and OpenScience (4-5 options: problems differ
+# less, guessing right 1 in 4). Tolerance 2%. Stage A: 34k x 4 = 136k answers, at the smoke set's 3,500-4,700 answers
+# per GPU-hour ~30-40 GPU-hours. Defaults and the meaning of every key: curate/config.py, docs/configuration.md,
+# curate/science.py, docs/science.md.
+#
+#   C=curate/configs/science_v1.yaml
+#   bin/curate fetch $C && bin/curate pool $C && bin/curate doctor $C --gpu && bin/curate submit-measure $C A
+#   bin/curate plan-b $C && bin/curate submit-measure $C B
+#   bin/curate estimate $C && bin/curate select $C && bin/curate report $C && bin/curate test-sets $C
+name: science_v1
+model: prelude-9b
+sampling: {temperature: 1.0, top_p: 1.0, max_tokens: 4096}
+target: {group_size: 8}
+problems: {max_chars: 4000}
+prompt: {max_prompt_tokens: 1536}
+science:
+  rel_tol: 0.02
+  round_tol: true
+  units: convert
+  mc: {chance_correction: true}
+sources:
+  # TIGER-Lab/WebInstruct-verified (apache-2.0): ~54.6k physics, ~24.0k chemistry, ~5.7k biology questions, plus
+  # engineering and other STEM. Numbers with units first; load_cap keeps a random 100k of a filtered source.
+  - name: wi_physics
+    path: TIGER-Lab/WebInstruct-verified
+    split: train
+    problem: question
+    answer: answer
+    verifier: science
+    meta: [category, answer_type, difficulty]
+    where: {category: Physics, answer_type: {in: [Float, Integer, Percentage, Fraction]}}
+    kinds: [number_unit, number, number_other_unit]
+    difficulty: &wi_difficulty {field: difficulty, kind: level,
+                                map: {Primary School: 1, Junior High School: 2, Senior High School: 3, University: 4, PhD: 5}}
+    strata: 4
+    max_problems: 14000
+  - name: wi_chemistry
+    path: TIGER-Lab/WebInstruct-verified
+    split: train
+    problem: question
+    answer: answer
+    verifier: science
+    meta: [category, answer_type, difficulty]
+    where: {category: Chemistry, answer_type: {in: [Float, Integer, Percentage, Fraction]}}
+    kinds: [number_unit, number, number_other_unit]
+    difficulty: *wi_difficulty
+    strata: 4
+    max_problems: 8000
+  - name: wi_bio_eng
+    path: TIGER-Lab/WebInstruct-verified
+    split: train
+    problem: question
+    answer: answer
+    verifier: science
+    meta: [category, answer_type, difficulty]
+    where: {category: {in: [Biology, Engineering, Other STEM]}, answer_type: {in: [Float, Integer, Percentage, Fraction]}}
+    kinds: [number_unit, number, number_other_unit]
+    difficulty: *wi_difficulty
+    max_problems: 2000
+    enabled: false
+  - name: wi_expression
+    path: TIGER-Lab/WebInstruct-verified
+    split: train
+    problem: question
+    answer: answer
+    verifier: science
+    meta: [category, answer_type, difficulty]
+    where: {category: {in: [Physics, Chemistry]}, answer_type: Expression}
+    kinds: [expression]
+    max_problems: 3000
+    enabled: false
+  - name: wi_mc
+    path: TIGER-Lab/WebInstruct-verified
+    split: train
+    problem: question
+    answer: answer
+    verifier: mcqa
+    meta: [category, difficulty]
+    where: {category: {in: [Physics, Chemistry, Biology]}, answer_type: Multiple Choice}
+    max_problems: 1500
+    enabled: false
+  # 10 options: chance 10%. voting_type all_aligned (13.6k: every model of the vote picked the answer; easier, smoke
+  # pass rate 0.79) and majority_aligned (11.7k; 0.49): both had the most between-problem spread in the smoke set
+  - name: wildsci_all
+    path: JustinTX/WildSci
+    split: train
+    problem: question
+    options: options
+    answer: answer
+    verifier: mcqa
+    meta: [discipline, nc_subdomain, voting_type]
+    where: {voting_type: all_aligned}
+    max_problems: 6000
+  - name: wildsci_majority
+    path: JustinTX/WildSci
+    split: train
+    problem: question
+    options: options
+    answer: answer
+    verifier: mcqa
+    meta: [discipline, nc_subdomain, voting_type]
+    where: {voting_type: majority_aligned}
+    max_problems: 6000
+  # 4 options, synthetic, R1 labels; numeric ones turned open. OS-Q3-235B-4 (2.7 GB) is the newer, larger file
+  - name: openscience
+    path: nvidia/OpenScience
+    config: OS-Q2.5-32B-4
+    split: train
+    problem: input
+    answer: output
+    answer_from: boxed
+    verifier: mcqa
+    science: {mc: {to_open: true}}
+    max_problems: 4000
+    enabled: false
+decontaminate:
+  evalsets:   # the science evaluations (add the Leonardo evaluation suite's own sets here)
+    - {name: gpqa, path: Idavidrein/gpqa, config: gpqa_extended, split: train, fields: [Question]}   # gated
+    - {name: mmlu_pro, path: TIGER-Lab/MMLU-Pro, split: test, fields: [question]}
+    - {name: mmlu, path: cais/mmlu, config: all, split: test, fields: [question]}
+    - {name: supergpqa, path: m-a-p/SuperGPQA, split: train, fields: [question]}
+    - {name: scibench, path: xw27/scibench, split: train, fields: [problem_text]}
+    - {name: olympiadbench_physics, path: Hothan/OlympiadBench, config: OE_TO_physics_en_COMP, split: train,
+       fields: [question]}
+    - {name: webinstruct_test, path: TIGER-Lab/WebInstruct-verified, split: test, fields: [question]}
+stage_a: {n: 4}
+stage_b: {n: 8, band: [0.05, 0.9], min_band_prob: 0.25, max_problems: 15000, skip_all_right: true}
+select:
+  target_size: 8000
+  heldout_size: 256
+  band: [0.05, 0.9]
+  min_signal: 0.4
+  max_source_share: 0.45
+measure: {shard_problems: 2000}
+# test sets for the comparison runs (bin/curate test-sets): SciBench (numbers with units, the unit in its own column)
+# and MMLU-Pro's science questions (10 options); both are decontamination sets above, so never trained on
+test_sets:
+  per_set: 128
+  sets:
+    - {name: scibench, path: xw27/scibench, split: train, problem: problem_text, answer: answer_number, unit: unit,
+       verifier: science}
+    - {name: mmlu_pro_science, path: TIGER-Lab/MMLU-Pro, split: test, problem: question, options: options,
+       answer: answer, verifier: mcqa, where: {category: {in: [physics, chemistry, biology]}}}

@@ -12,20 +12,24 @@ right/total counts from all stages. From the posterior:
 The answer audit runs over the same answers (answers.possible_miss and friends): a problem whose wrong
 answers often look right (final number or boxed text equals the reference) gets status reward_suspect; one
 whose answers are mostly cut off at max_tokens gets mostly_cut_off. Both are left out of the selection.
+Science answers count as possible misses when their number is just outside the tolerance or right in a unit of
+another kind. Multiple choice (science.mc.chance_correction): mean, p_band and signal are those of the knowledge
+part q = (p - 1/k) / (1 - 1/k) of the pass rate, so problems the model only guesses aren't selected for looking
+mixed; the uncorrected values are kept as mean_raw and signal_raw.
 """
 from __future__ import annotations
 
 import json
 import random
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 
 import numpy as np
 
 from . import answers as A
 from .common import read_jsonl_gz, read_parquet, write_json, write_parquet
-from .config import seldir, workdir
-from .measure import chunk_files, stage_dir
+from .config import pooldir, seldir, workdir
+from .measure import chunk_files
 
 _GRID = np.linspace(0.0005, 0.9995, 1000)
 _LOGX, _LOG1X = np.log(_GRID), np.log1p(-_GRID)
@@ -41,6 +45,19 @@ def posterior(a: float, b: float, k: int, n: int, lo: float, hi: float, g: int) 
     band = float(w[(_GRID >= lo) & (_GRID <= hi)].sum())
     signal = float((w * (1 - _GRID ** g - (1 - _GRID) ** g)).sum())
     return mean, band, signal
+
+
+@lru_cache(maxsize=100000)
+def posterior_chance(a: float, b: float, k: int, n: int, lo: float, hi: float, g: int, c: float) -> tuple:
+    """As posterior, for the knowledge part q of a multiple-choice pass rate p = q + (1 - q) c (c = 1/options: a
+    model that knows nothing still guesses right that often): (mean q, P(lo <= q <= hi), E[1 - q^g - (1-q)^g],
+    mean p, E[1 - p^g - (1-p)^g]). The last two are the uncorrected values."""
+    logw = (a + k - 1) * _LOGX + (b + n - k - 1) * _LOG1X
+    w = np.exp(logw - logw.max())
+    w /= w.sum()
+    q = np.clip((_GRID - c) / (1 - c), 0.0, 1.0)
+    return (float((w * q).sum()), float(w[(q >= lo) & (q <= hi)].sum()), float((w * (1 - q ** g - (1 - q) ** g)).sum()),
+            float((w * _GRID).sum()), float((w * (1 - _GRID ** g - (1 - _GRID) ** g)).sum()))
 
 
 def fit_prior(counts: list[tuple[int, int]]) -> tuple[float, float]:
@@ -66,9 +83,73 @@ def load_answers(cfg: dict, stage: str) -> dict[str, dict]:
     return out
 
 
-def _problem_audit(answers: list[dict], ref: str) -> dict:
+CODE_KEYS = ("right_cap", "right_all", "near_miss", "harness_error", "no_code", "timeout")
+
+
+def _code_audit(answers: list[dict]) -> dict:
+    """Code answers: how they failed (a JSON {reason: count}), how many pass the cap longest tests (right_cap:
+    the pass count if the reward scored only those), near misses (wrong by letter case or whitespace only: a
+    reward too strict for the problem's output format?), harness errors (our runner, not the answer).
+    right_cap / right_all: answers passing the cap longest tests / every test, whichever the reward scores with."""
+    fails = Counter((a.get("code") or {}).get("fail") or "?" for a in answers if a["score"] < 1)
+    return {
+        "right_cap": sum(bool((a.get("code") or {}).get("pass_cap")) for a in answers),
+        "right_all": sum(bool((a.get("code") or {}).get("pass_all")) for a in answers),
+        "near_miss": sum(a["score"] < 1 and bool((a.get("code") or {}).get("near_miss")) for a in answers),
+        "harness_error": fails.get("harness_error", 0),
+        "no_code": fails.get("no_code", 0) + fails.get("wrong_language", 0),
+        "timeout": fails.get("timeout", 0),
+        "fails": fails,
+    }
+
+
+TOLS = (0.005, 0.01, 0.02, 0.05, 0.1)   # relative errors the report tries the science answers at
+
+
+def _science_audit(answers: list[dict], rel_tol: float) -> dict:
+    """Science answers (score_details "science"): near misses (number within 5x the tolerance, or right in a unit
+    of another kind), answers boxing several values, right ones without a box, how the units compared, and how
+    many would be right at each relative error in TOLS (unit mismatches never)."""
+    det = [(a, a.get("science") or {}) for a in answers]
+    done = [(a, d) for a, d in det if not a["cut_off"]]
+    quantity = any(d.get("kind") == "quantity" for _, d in det)
+    out = {"possible_misses": sum(a["score"] < 1 and bool(d.get("near_miss")) for a, d in done),
+           "several_answers": sum(d.get("how") == "several" for _, d in done),
+           "right_unboxed": sum(a["score"] >= 1 and d.get("how") in ("line", "marked", "hashes") for a, d in det),
+           "hows": Counter(d.get("how") or "?" for _, d in done),
+           "no_final": sum(d.get("how") == "none" for _, d in done),
+           "unparsed": sum(d.get("unit") == "unparsed" for _, d in done),
+           "round_only": sum(a["score"] >= 1 and (d.get("rel_err") or 0) > rel_tol for a, d in det),
+           "units": Counter(d["unit"] for _, d in done if d.get("unit")),
+           "tol_right": {}}
+    if quantity:
+        for t in TOLS:
+            out["tol_right"][str(t)] = sum(d.get("rel_err") is not None and d.get("unit") != "mismatch"
+                                           and d["rel_err"] <= t for _, d in det)
+    return out
+
+
+def _problem_audit(answers: list[dict], ref: str, verifier: str = "math", rel_tol: float = 0.02) -> dict:
     n = len(answers)
     complete = [a for a in answers if not a["cut_off"]]
+    if verifier in ("science", "mcqa"):   # the math checks (possible misses by text, ####) don't apply
+        out = {"right": sum(a["score"] >= 1 for a in answers), "n": n,
+               "score_errors": sum(a["score"] < 0 for a in answers),
+               "cut_off": sum(a["cut_off"] for a in answers), "possible_misses": 0, "several_answers": 0,
+               "boxed": sum("\\boxed" in a["text"] for a in answers), "hash_format": 0, "right_unboxed": 0,
+               "tokens": sum(a["tokens"] for a in answers)}
+        if verifier == "science":
+            out.update(_science_audit(answers, rel_tol))
+        else:
+            out["choices"] = Counter((a.get("mcqa") or {}).get("choice") or "-" for a in complete)
+        return out
+    if verifier == "code":   # the math checks (boxed answers, possible misses) mean nothing here
+        out = {"right": sum(a["score"] >= 1 for a in answers), "n": n,
+               "score_errors": sum(a["score"] < 0 for a in answers),
+               "cut_off": sum(a["cut_off"] for a in answers), "possible_misses": 0, "several_answers": 0,
+               "boxed": 0, "hash_format": 0, "right_unboxed": 0, "tokens": sum(a["tokens"] for a in answers)}
+        out.update(_code_audit(answers))
+        return out
     misses = [a for a in complete if a["score"] < 1 and A.possible_miss(a["text"], ref)]
     return {
         "right": sum(a["score"] >= 1 for a in answers),
@@ -86,44 +167,75 @@ def _problem_audit(answers: list[dict], ref: str) -> dict:
 
 def estimate(cfg: dict, stages=("A", "B"), quiet: bool = False) -> list[dict]:
     wd = workdir(cfg)
-    pool = {r["extra_info"]["uid"]: r for r in read_parquet(wd / "pool.parquet")}
+    pool = {r["extra_info"]["uid"]: r for r in read_parquet(pooldir(cfg) / "pool.parquet")}
     per_stage = {s: load_answers(cfg, s) for s in stages}
     if not per_stage.get("A"):
-        raise SystemExit("no stage A answers yet (python -m curate measure ... / curate/submit_measure.sh)")
+        raise SystemExit("no stage A answers yet (bin/curate submit-measure <config> A)")
     lo, hi = cfg["stage_b"]["band"]
     g = int(cfg["target"]["group_size"])
     acfg = cfg["audit"]
+    from .science import settings as science_settings
+
+    sci = {s["name"]: science_settings(cfg["science"], s) for s in cfg["sources"]}
     rows = []
     for uid, rec_a in per_stage["A"].items():
         if uid not in pool:
             continue   # measured with an older pool
         r = pool[uid]
         ref = r["reward_model"]["ground_truth"]
+        verifier = r["extra_info"].get("verifier", "math")
         st = {"uid": uid, "source": r["data_source"], "skipped": rec_a.get("skipped") or ""}
-        a = _problem_audit(rec_a["answers"], ref)
+        tol = float(json.loads(r["extra_info"].get("verifier_kwargs") or "{}").get("rel_tol") or 0.02)
+        a = _problem_audit(rec_a["answers"], ref, verifier, tol)
         st.update({"n_a": a["n"], "right_a": a["right"]})
         tot = dict(a)
         rec_b = per_stage.get("B", {}).get(uid)
-        b = _problem_audit(rec_b["answers"], ref) if rec_b else None
+        b = _problem_audit(rec_b["answers"], ref, verifier, tol) if rec_b else None
         st.update({"n_b": b["n"] if b else 0, "right_b": b["right"] if b else 0})
         if b:
-            for k in tot:
-                tot[k] += b[k]
+            for k in tot:   # counts, and dicts of counts (code failure reasons, units, letters, tolerances)
+                if isinstance(tot[k], dict):
+                    tot[k] = {x: tot[k].get(x, 0) + b[k].get(x, 0) for x in set(tot[k]) | set(b[k])}
+                else:
+                    tot[k] += b[k]
         st.update({k: tot[k] for k in ("n", "right", "cut_off", "possible_misses", "boxed", "hash_format",
                                        "right_unboxed", "score_errors", "several_answers")})
         st["mean_tokens"] = tot["tokens"] / tot["n"] if tot["n"] else 0.0
+        meta = json.loads(r["extra_info"]["meta"])
+        st["verifier"] = verifier
+        if verifier == "code":
+            st.update({k: tot[k] for k in CODE_KEYS})
+            st["code_fails"] = json.dumps(dict(tot["fails"]), sort_keys=True)
+            st["tests_kind"] = meta.get("tests_kind", "")
+            st["n_tests"] = int(meta.get("n_tests") or 0)
+        if verifier in ("science", "mcqa"):
+            st["answer_kind"] = meta.get("answer_type", "")
+        if verifier == "science":
+            st.update({k: tot[k] for k in ("no_final", "unparsed", "round_only")})
+            st["units"] = json.dumps(dict(tot["units"]), sort_keys=True)
+            st["hows"] = json.dumps(dict(tot["hows"]), sort_keys=True)
+            st["right_unboxed"] = tot["right_unboxed"]
+            st["tol_right"] = json.dumps(dict(tot["tol_right"]), sort_keys=True)
+        if verifier == "mcqa":
+            st["options"] = int(json.loads(r["extra_info"].get("verifier_kwargs") or "{}").get("options") or 0)
+            st["answer_letter"] = ref
+            st["choices"] = json.dumps(dict(tot["choices"]), sort_keys=True)
         wrong_complete = tot["n"] - tot["right"] - tot["cut_off"]
         status = "ok"
         if st["skipped"]:
             status = st["skipped"]
+        elif verifier == "code" and tot["n"] and tot["harness_error"] / tot["n"] > acfg["max_harness_error_rate"]:
+            status = "reward_error"   # our test runner failed, not the answers (see code_detail in the answers)
         elif tot["n"] and tot["cut_off"] / tot["n"] > acfg["max_cut_off_rate"]:
             status = "mostly_cut_off"
         elif tot["n"] - tot["cut_off"] > 0 and tot["several_answers"] / (tot["n"] - tot["cut_off"]) > acfg["max_multi_answer_rate"]:
             status = "multi_part"
         elif wrong_complete > 0 and tot["possible_misses"] / tot["n"] > acfg["max_miss_rate"]:
             status = "reward_suspect"
+        elif verifier == "code" and wrong_complete > 0 and tot["near_miss"] / tot["n"] > acfg["max_miss_rate"]:
+            status = "reward_suspect"   # many answers wrong only by case or whitespace
         st["status"] = status
-        st["difficulty"] = json.loads(r["extra_info"]["meta"]).get("difficulty")
+        st["difficulty"] = meta.get("difficulty")
         rows.append(st)
     # priors per source from stage A of measured problems
     by_source = defaultdict(list)
@@ -134,8 +246,16 @@ def estimate(cfg: dict, stages=("A", "B"), quiet: bool = False) -> list[dict]:
     for st in rows:
         pa, pb = priors.get(st["source"], (1.0, 1.0))
         st["prior_a"], st["prior_b"] = pa, pb
-        if st["n"]:
+        chance = (st.get("verifier") == "mcqa" and st.get("options")
+                  and (sci.get(st["source"]) or cfg["science"])["mc"].get("chance_correction", True))
+        if st["n"] and chance:   # multiple choice: band and signal on the knowledge part, the raw values kept
+            (st["mean"], st["p_band"], st["signal"], st["mean_raw"],
+             st["signal_raw"]) = posterior_chance(round(pa, 3), round(pb, 3), st["right"], st["n"], lo, hi, g,
+                                                  round(1 / st["options"], 6))
+        elif st["n"]:
             st["mean"], st["p_band"], st["signal"] = posterior(round(pa, 3), round(pb, 3), st["right"], st["n"], lo, hi, g)
+            if st.get("verifier") == "mcqa":
+                st["mean_raw"], st["signal_raw"] = st["mean"], st["signal"]
         else:
             st["mean"], st["p_band"], st["signal"] = None, 0.0, 0.0
     only_a = tuple(stages) == ("A",)
@@ -197,11 +317,22 @@ def plan_b(cfg: dict) -> list[dict]:
         print(f"  {s:<16} {k:>6} of {n:>6}")
     zero = sum(1 for st in cands if st["right_a"] == 0)
     print(f"  of which {zero} got 0 of {cfg['stage_a']['n']} right in stage A (possibly hard but learnable)")
-    tp = stage_dir(cfg, "A") / "throughput.jsonl"
-    if tp.exists():
-        recs = [json.loads(line) for line in open(tp) if line.strip()]
-        rate = sum(r["answers"] for r in recs) / max(sum(r["total_s"] for r in recs), 1e-9)
-        h = len(plan) * sb["n"] / max(rate, 1e-9) / 3600
-        print(f"  at stage A's {rate * 3600:.0f} answers/h per node: ~{h:.1f} node-hours")
-    print(f"wrote {wd / 'plan_b.parquet'}")
+    note = gpu_hours_note(cfg, len(plan) * int(sb["n"]))
+    if note:
+        print(note)
+    print(f"wrote {wd / 'plan_b.parquet'}; next: bin/curate submit-measure {cfg['config_path']} B")
     return plan
+
+
+def gpu_hours_note(cfg: dict, answers: int) -> str:
+    """'at stage A's rate: ~X GPU-hours, ~Y h with N tasks' for a number of answers to sample ('' before stage A)."""
+    from .measure import rates
+
+    r = rates(cfg, "A")
+    if not r:
+        return ""
+    gh = answers / max(r["answers_per_gpu_hour"], 1e-9)
+    t = max(int(cfg["site"]["measure"]["max_tasks"]), 1)
+    h = answers / max(r["answers_per_task_hour"], 1e-9) / t
+    return (f"  at stage A's {r['answers_per_gpu_hour']:.0f} answers per GPU-hour: ~{gh:.1f} GPU-hours, "
+            f"~{h:.1f} h with {t} task{'s' if t > 1 else ''} at once")

@@ -1,12 +1,23 @@
 # Configuration
 
-One YAML file per campaign, merged over the defaults in `curate/config.py` (which comments every key). A key
-the config doesn't set keeps its default; an unknown top-level key is an error, so typos don't pass silently.
-Values may use environment variables (`$USER`).
+Three kinds of YAML file meet at every command (`curate/config.py`, which comments every key):
+
+- a **campaign** (`curate/configs/<name>.yaml`): what to measure and how: sources, prompt, sampling, reward,
+  selection. The same on every cluster. This page is mostly about it.
+- a **model profile** (`models/<name>.yaml`): which checkpoint, and how vLLM runs it (parallelism, dtype).
+  See [models/README.md](../models/README.md).
+- a **site** (`sites/<site>/site.yaml`): where: scheduler, GPUs and CPUs per node, paths, time limits, and the vLLM
+  settings that depend on the hardware. See [sites.md](sites.md).
+
+Each is merged over its defaults: a key a file doesn't set keeps its default; an unknown key is an error, so typos
+don't pass silently. Values may use environment variables (`$USER`). Hardware keys that used to be in a campaign's
+`measure:` (`gpu_memory`, `attention_backend`, `compile`, `max_num_seqs`, `max_nodes`, `time`, `score_workers`)
+are refused there with a pointer to where they live now.
 
 ```yaml
 name: math_v1                     # campaign name: data/curation/<name>/ (default: the file name)
-model: /shared/$USER/models/Prelude-SFT-Propella-Excellent-v0.2   # the checkpoint the training run starts from
+model: prelude-9b                 # a profile in models/ (or a model folder); --model overrides it per command
+frozen_pool: null                 # a frozen pool to use instead of building one (smoke sets, smoke/README.md)
 
 prompt:                           # must be the training run's
   instruction: "Solve the following math problem. Explain your reasoning and put the final answer in \\boxed{}.\n\n"
@@ -20,7 +31,7 @@ decontaminate: {evalsets: [...]}  # benchmarks the training data must not overla
 stage_a: {n: 4}
 stage_b: {n: 8, band: [0.05, 0.9], min_band_prob: 0.25, max_problems: 15000, skip_all_right: true}
 select: {target_size: 8000, heldout_size: 256, band: [0.05, 0.9], min_signal: 0.4, ...}
-measure: {max_nodes: 3, time: "06:00:00", ...}
+measure: {shard_problems: 2000, ...}   # problems per task; hardware settings are the site's
 test_sets: {per_set: 128, sets: [...]}   # for comparison runs
 ```
 
@@ -58,6 +69,13 @@ dataset's own difficulty label predicts your model's pass rate. If it does, a la
 Decontamination sets (`decontaminate.evalsets`) use the same loading keys plus `fields`: the text fields to
 compare against.
 
+Code sources (`verifier: code`, `answer_from: tests`) take their tests from a field instead of an answer, plus
+reference solutions for the audit, starter code and per-source `code:` settings; see [code.md](code.md).
+
+Science sources (`verifier: science` for open answers, `verifier: mcqa` for multiple choice) add `options:` (a column
+with the options), `unit:` (a column with the reference's unit), `kinds:` (open-answer kinds kept) and per-source
+`science:` settings (tolerance, units, the multiple-choice chance correction); see [science.md](science.md).
+
 ## Settings worth knowing
 
 | Key | Default | Meaning |
@@ -73,8 +91,10 @@ compare against.
 | `select.heldout_size`, `heldout_pool_size` | 256, 0 | held-out test sets: like the selection, and like the whole pool |
 | `select.variant` | "" | another selection from the same measurements (below) |
 | `audit.max_miss_rate`, `max_cut_off_rate`, `max_multi_answer_rate` | 0.25, 0.5, 0.5 | per-problem audit thresholds |
-| `measure.max_nodes`, `shard_problems`, `time` | 3, 2000, 6 h | tasks running at once, problems per task, task time limit |
-| `measure.max_num_seqs` | vLLM's default | answers generated at once (512 used on the GB10s) |
+| `science.rel_tol`, `round_tol`, `units` | 0.02, true, convert | how science answers are compared (science.md) |
+| `science.mc.chance_correction`, `to_open` | true, false | multiple choice: select on the knowledge part of the pass rate; numeric options to open questions |
+| `measure.shard_problems` | 2000 | problems per measurement task |
+| `frozen_pool` | none | a frozen pool (`bin/curate freeze`) that `pool` uses instead of building one |
 | `scaling.sample_size`, `answers`, `group_sizes` | 2000, 32, 1-32 | the group-size check (`plan-c`, `scaling`) |
 | `test_sets.per_set`, `sets` | 128, [] | test sets for comparison runs: held-out set(s) plus these |
 
@@ -94,6 +114,28 @@ selection stays untouched. Comparison runs on it are named `cur-math_v1-g16-<run
 
 ## A new model or dataset
 
-Copy a config, give it a new `name`, set `model` (and `prompt` and `sampling` to the new training run's), and add or
-remove sources. Run the smoke campaign first on a new cluster or model: its report shows answers per hour, which
-tells you how many problems a campaign can measure in the time you have.
+A new model: a profile in `models/` (models/README.md), then `--model <profile>` on the same campaign, or set
+`model:` in a copy. If the new model's training run uses another prompt or sampling, that is a new campaign (copy
+the config, new `name`). Run the smoke set first for every new model and on every new cluster
+([smoke/README.md](../smoke/README.md)): its report shows answers per GPU-hour, which tells you how many problems a
+campaign can measure in the time you have, and `compare-models` puts it next to the models measured before.
+
+A new dataset: add a source entry; pin `revision:` for anything that must be rebuilt identically later.
+
+## Site settings (sites/<site>/site.yaml)
+
+| Key | Meaning |
+|---|---|
+| `scheduler` | `slurm`, or `none` (tasks run one after the other on this machine) |
+| `gpus_per_node`, `cpus_per_node`, `gpu_memory_gb` | the node; decide how many instances share a node and the CPUs per task |
+| `shared_fs` | a path every node sees; the repo must be under it |
+| `paths.models` | `{models}` in model profiles |
+| `slurm.partition`, `account`, `qos`, `extra` | sbatch options |
+| `slurm.gpu_request`, `cpus_request` | how this cluster asks for GPUs and CPUs (`--gres=gpu:{gpus}`, `--gpus-per-node={gpus}`, ...) |
+| `slurm.exclusive` | `auto` (whole node when a task takes all its GPUs), `true`, `false` |
+| `measure.max_tasks`, `time`, `score_workers` | tasks at once, time limit per task, scoring threads per task |
+| `vllm.gpu_memory_utilization`, `attention_backend`, `enforce_eager`, `max_num_seqs` | hardware-dependent vLLM settings; a model profile can override them |
+| `env` | environment variables for jobs (e.g. `HF_HUB_OFFLINE: "1"`) |
+
+The shell side (`site.sh`): `RUNTIME` (`docker`, `apptainer`, `venv`) and that runtime's variables (image, mounts,
+environment); see [sites.md](sites.md).

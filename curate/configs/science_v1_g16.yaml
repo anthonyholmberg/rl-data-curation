@@ -1,0 +1,16 @@
+# science_v1's measurements, selected for groups of 16 answers (rollout.n = 16, as planned for Leonardo). No new
+# measuring. Files: data/curation/science_v1/<model>/selections/g16/.
+#
+#   bin/curate estimate curate/configs/science_v1_g16.yaml
+#   bin/curate select   curate/configs/science_v1_g16.yaml
+#   bin/curate report   curate/configs/science_v1_g16.yaml
+base: science_v1.yaml
+
+target: {group_size: 16}
+
+select:
+  variant: g16
+  band: [0.03, 0.95]      # wider at G = 16 (see math_v1_g16.yaml); min_signal still decides
+  target_size: 8000
+  heldout_size: 500
+  heldout_pool_size: 500

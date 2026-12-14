@@ -1,0 +1,34 @@
+# CINECA Leonardo, Booster partition: 4 x A100 64 GB and one 32-core Xeon 8358 per node, 512 GB RAM, Slurm,
+# no Docker. NOT VALIDATED YET: the values marked TODO are placeholders, and the launcher refuses to submit while
+# any are left. Port checklist: README.md (next to this file) and docs/sites.md.
+description: Leonardo Booster (4 x A100 64 GB per node), NOT VALIDATED
+scheduler: slurm
+gpus_per_node: 4
+cpus_per_node: 32
+gpu_memory_gb: 64
+shared_fs: TODO                  # the project's work area every node sees (the repo must live under it)
+paths:
+  models: TODO                   # e.g. a models folder in the project's work area
+
+slurm:
+  partition: TODO                # the Booster production partition (to confirm)
+  account: TODO                  # your project account
+  qos: null                      # e.g. a debug QoS for `doctor --gpu` and trial runs
+  gpu_request: "--gres=gpu:{gpus}"
+  cpus_request: "--cpus-per-task={cpus}"
+  exclusive: auto                # several 1-GPU instances (the 9B) share a node; 4-GPU instances take it whole
+  extra: []
+
+measure:
+  max_tasks: 8                   # instances at once (a 9B: 4 per node)
+  time: "24:00:00"               # to confirm: the partition's limit
+  score_workers: 6               # 8 CPU cores per GPU
+
+vllm:
+  gpu_memory_utilization: 0.9    # A100s have their own memory (the GB10's 0.75 is for its shared memory)
+  attention_backend: null        # vLLM's default (FlashAttention on A100)
+  enforce_eager: false
+
+env:
+  HF_HUB_OFFLINE: "1"            # compute nodes: run `bin/curate fetch` on a login node first
+  HF_DATASETS_OFFLINE: "1"

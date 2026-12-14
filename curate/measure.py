@@ -7,15 +7,16 @@ Sampling is the target run's (config prompt + sampling): same prompt, chat templ
 top_p and answer-length cap. Every problem gets its own sampling seed (from its uid and the stage), so the
 answers don't depend on how problems were split over jobs or chunks.
 
-Made for shared nodes: submit with curate/submit_measure.sh, which starts a Slurm array of one-node tasks,
-at most measure.max_nodes at a time. Each task takes every k-th problem, writes its answers after every chunk
-of measure.chunk_problems problems (measure/<stage>/chunks/*.jsonl.gz, atomic), and skips problems any
-earlier task finished. A task killed by its time limit, scancel or a crash loses at most one chunk; submitting
-again (with any number of shards) measures only what is missing.
+Made for shared clusters: submit with `bin/curate submit-measure`, which starts an array of tasks, at most
+the site's measure.max_tasks at a time. A task is one vLLM instance: tensor_parallel_size x
+pipeline_parallel_size GPUs (model profile), on one node. Each task takes every k-th problem, saves finished
+problems every measure.flush_seconds (measure/<stage>/chunks/*.jsonl.gz, atomic), merges its own files into one
+when it ends, and skips problems any earlier task finished. A task killed by its time limit, scancel or a crash
+loses a few minutes of work; submitting again (with any number of shards) measures only what is missing.
 
-vLLM settings that work on the GB10s: eager mode (torch.compile hung) and the Triton attention backend
-(FlashAttention 2 failed with "PTX was compiled with an unsupported toolchain"); measure.compile and
-measure.attention_backend change them.
+vLLM settings come from cfg["engine"]: the site's hardware settings (memory share, attention backend, eager
+mode, answers at once) with the model profile's on top (parallelism, dtype). Each task appends what it ran with
+(site, model, GPUs, versions, reward hash) to measure/<stage>/runs.jsonl.
 """
 from __future__ import annotations
 
@@ -31,31 +32,47 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .common import read_jsonl_gz, read_parquet, write_jsonl_gz
-from .config import workdir
+from .config import pooldir, workdir
 
-_REWARD = None
+_SCORER = None
 
 
 def _scorer(workers: int) -> ThreadPoolExecutor:
-    """Scoring runs in threads: verl's math-verify wrapper runs math-verify
-    in its own worker processes (worker processes of ours could not start those)."""
-    global _REWARD
-    if _REWARD is None:
-        from .common import load_reward
+    """Scoring runs in threads: verl's math-verify wrapper runs math-verify in its own worker processes (worker
+    processes of ours could not start those), and the code runner's programs are processes of their own anyway,
+    so threads keep the CPUs busy."""
+    global _SCORER
+    if _SCORER is None:
+        from .common import check_reward, load_reward, load_scorer
 
-        from .common import check_reward
-
-        _REWARD = load_reward()
-        check_reward(_REWARD)
+        check_reward(load_reward())
+        _SCORER = load_scorer()
     return ThreadPoolExecutor(workers)
 
 
-def _score(job):
+def _score(job) -> dict:
+    """{"score", and for code "code" (failure reason, tests passed, pass_cap/pass_all) and "code_detail"}."""
     data_source, text, ref, extra = job
     try:
-        return float(_REWARD(data_source, text, ref, extra))
-    except Exception:   # a reward crash: -1, counted in the audit as score_error (and not as right)
-        return -1.0
+        return _SCORER(data_source, text, ref, extra)
+    except Exception as e:   # a reward crash: -1, counted in the audit as score_error (and not as right)
+        return {"score": -1.0, "error": f"{type(e).__name__}: {e}"[:200]}
+
+
+def _apply_score(a: dict, d: dict) -> None:
+    """Put a score_details result on a saved answer."""
+    a["score"] = float(d["score"])
+    for key in ("science", "mcqa"):   # how the answer was read: relative error, units, the letter picked
+        if key in d:
+            a[key] = d[key]
+        else:
+            a.pop(key, None)
+    if "code" in d:
+        a["code"] = d["code"]
+        if d.get("code_detail") and a["score"] < 1:
+            a["code_detail"] = d["code_detail"]
+        else:
+            a.pop("code_detail", None)
 
 
 def stage_dir(cfg: dict, stage: str) -> Path:
@@ -76,14 +93,14 @@ def done_uids(cfg: dict, stage: str) -> set[str]:
 def stage_items(cfg: dict, stage: str) -> list[dict]:
     """[{uid, row, n}] for a stage, sorted by uid (a hash, so shards get a mix of sources)."""
     wd = workdir(cfg)
-    pool = {r["extra_info"]["uid"]: r for r in read_parquet(wd / "pool.parquet")}
+    pool = {r["extra_info"]["uid"]: r for r in read_parquet(pooldir(cfg) / "pool.parquet")}
     if stage == "A":
         items = [{"uid": u, "row": r, "n": cfg["stage_a"]["n"]} for u, r in pool.items()]
     elif stage == "B" or is_top_up(stage):
         plan = wd / f"plan_{stage.lower() if stage == 'B' else stage}.parquet"
         if not plan.exists():
             how = "plan-b <config>` after stage A" if stage == "B" else f"plan-c <config> --answers {stage[1:]}`"
-            raise SystemExit(f"no {plan}: run `python -m curate {how}")
+            raise SystemExit(f"no {plan}: run `bin/curate {how}")
         items = [{"uid": p["uid"], "row": pool[p["uid"]], "n": int(p["n"])} for p in read_parquet(plan) if int(p["n"]) > 0]
     else:
         raise SystemExit(f"unknown stage {stage!r} (A, B, or C<answers> such as C32)")
@@ -111,23 +128,21 @@ class VLLMGenerator:
     def __init__(self, cfg: dict):
         from vllm import LLM
 
-        m, s = cfg["measure"], cfg["sampling"]
         self.cfg = cfg
         self.ctk = cfg["prompt"]["chat_template_kwargs"]
-        kwargs = dict(model=cfg["model"], gpu_memory_utilization=m["gpu_memory"], seed=cfg["seed"],
-                      max_model_len=cfg["prompt"]["max_prompt_tokens"] + s["max_tokens"],
-                      enable_prefix_caching=True, enforce_eager=not m["compile"])
-        if m.get("max_num_seqs"):
-            kwargs["max_num_seqs"] = int(m["max_num_seqs"])
-        print(f"{time.strftime('%H:%M:%S')} starting vLLM ({'compiled' if m['compile'] else 'eager'}, "
-              f"attention {m['attention_backend'] or 'default'})", flush=True)
-        self.llm = self._make(LLM, m["attention_backend"], kwargs)
+        kwargs = engine_kwargs(cfg)
+        e = cfg["engine"]
+        print(f"{time.strftime('%H:%M:%S%z')} starting vLLM: {cfg['model_name']} on {e['gpus']} GPU(s) "
+              f"(TP {e['tensor_parallel_size']}, PP {e['pipeline_parallel_size']}), "
+              f"{'eager' if e.get('enforce_eager') else 'compiled'}, attention {e.get('attention_backend') or 'default'}",
+              flush=True)
+        self.llm = self._make(LLM, e.get("attention_backend"), kwargs)
         self.tok = self.llm.get_tokenizer()
         try:
             seqs = self.llm.llm_engine.vllm_config.scheduler_config.max_num_seqs
         except AttributeError:
             seqs = "?"
-        print(f"{time.strftime('%H:%M:%S')} vLLM ready (at most {seqs} answers generated at once)", flush=True)
+        print(f"{time.strftime('%H:%M:%S%z')} vLLM ready (at most {seqs} answers generated at once)", flush=True)
 
     @staticmethod
     def _make(LLM, backend, kwargs):
@@ -194,6 +209,62 @@ class StreamUnsupported(Exception):
     pass
 
 
+def engine_kwargs(cfg: dict) -> dict:
+    """vllm.LLM arguments of the task's instance (cfg["engine"]: site settings, model profile on top)."""
+    e, s = cfg["engine"], cfg["sampling"]
+    kwargs = dict(model=cfg["model"], seed=cfg["seed"], enable_prefix_caching=True,
+                  max_model_len=cfg["prompt"]["max_prompt_tokens"] + s["max_tokens"],
+                  gpu_memory_utilization=float(e["gpu_memory_utilization"]),
+                  enforce_eager=bool(e.get("enforce_eager")),
+                  tensor_parallel_size=int(e["tensor_parallel_size"]),
+                  pipeline_parallel_size=int(e["pipeline_parallel_size"]))
+    if e.get("dtype") and e["dtype"] != "auto":
+        kwargs["dtype"] = e["dtype"]
+    if e.get("quantization"):
+        kwargs["quantization"] = e["quantization"]
+    if e.get("max_num_seqs"):
+        kwargs["max_num_seqs"] = int(e["max_num_seqs"])
+    if cfg["model_profile"].get("revision") and not Path(cfg["model"]).exists():
+        kwargs["revision"] = cfg["model_profile"]["revision"]   # loading from the hub; a local folder is its revision
+    kwargs.update(e.get("extra") or {})
+    return kwargs
+
+
+def provenance(cfg: dict) -> dict:
+    """What a measurement ran with, so results of different models, sites and code versions can be told apart."""
+    import hashlib
+    import platform
+
+    from .config import REPO
+
+    def sha(path):
+        try:
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+        except OSError:
+            return None
+
+    code = hashlib.sha256()
+    for f in sorted((REPO / "curate").glob("*.py")):
+        code.update(f.read_bytes())
+    versions = {}
+    for mod in ("vllm", "torch", "verl", "transformers"):
+        try:
+            versions[mod] = __import__(mod).__version__
+        except Exception:
+            versions[mod] = None
+    rev = cfg["model_profile"].get("revision")
+    try:   # a downloaded snapshot knows its commit
+        rev = rev or json.loads((Path(cfg["model"]) / ".curate_model.json").read_text()).get("revision")
+    except (OSError, ValueError):
+        pass
+    return {"time": time.strftime("%Y-%m-%d %H:%M:%S%z"), "host": socket.gethostname(), "site": cfg["site"]["name"],
+            "model": cfg["model_name"], "model_path": cfg["model"], "model_revision": rev,
+            "gpus": cfg["engine"]["gpus"], "engine": {k: v for k, v in cfg["engine"].items() if k != "extra"},
+            "python": platform.python_version(), "versions": versions, "code_sha": code.hexdigest()[:16],
+            "reward_sha": sha(REPO / "grpo/reward.py"), "campaign": cfg["config_path"],
+            "slurm_job": os.environ.get("SLURM_ARRAY_JOB_ID") or os.environ.get("SLURM_JOB_ID")}
+
+
 class FakeGenerator:
     """For tests and dry runs without a GPU (--fake): each problem gets a fixed true pass rate from its uid;
     answers are boxed right/wrong answers, with some cut off, some in GSM8K's #### format and some that the
@@ -219,9 +290,24 @@ class FakeGenerator:
             tick()
 
     def generate(self, prompts, ns, seeds, refs=None, uids=None):
+        """refs: the problems' rows. Math: boxed answers, right with the problem's made-up pass rate. Code:
+        programs that look the tests up (so the real runner scores them), right with that pass rate, plus some
+        right only on the longest tests, wrong, timing out, without code or in another language."""
         out = []
         for i, (n, sd) in enumerate(zip(ns, seeds)):
-            rng, p, ref = random.Random(sd), self.true_rate(uids[i]), refs[i]
+            row = refs[i]
+            rng, p = random.Random(sd), self.true_rate(uids[i])
+            verifier = row["extra_info"].get("verifier")
+            if verifier == "code":
+                out.append([self._code_answer(row, p, rng) for _ in range(n)])
+                continue
+            if verifier == "mcqa":
+                out.append([self._mc_answer(row, p, rng) for _ in range(n)])
+                continue
+            if verifier == "science" and self._quantity(row) is not None:
+                out.append([self._science_answer(row, p, rng) for _ in range(n)])
+                continue
+            ref = row["reward_model"]["ground_truth"]
             answers = []
             for _ in range(n):
                 r = rng.random()
@@ -236,6 +322,90 @@ class FakeGenerator:
                     answers.append((f"So we get \\boxed{{{ref} + {rng.randint(1, 9)}}}.", rng.randint(150, 900), "stop"))
             out.append(answers)
         return out
+
+    @staticmethod
+    def _quantity(row):
+        from .common import load_reward_module
+
+        return load_reward_module().sci_quantity(row["reward_model"]["ground_truth"])
+
+    def _science_answer(self, row, p, rng):
+        """Right: the reference boxed, in SI base units, without its unit, or on a closing "answer is" line; wrong: the
+        value off by 30-200% or just outside the tolerance (a near miss), a unit of the wrong kind, no answer."""
+        from .science import si_text
+
+        ref = row["reward_model"]["ground_truth"]
+        q = self._quantity(row)
+        tok = rng.randint(150, 900)
+        r = rng.random()
+        if r < 0.03:
+            return ("Let me think step by step " * 50, self.cfg["sampling"]["max_tokens"], "length")
+        if r < 0.05:
+            return ("I am not sure how to solve this problem.", tok, "stop")
+        if rng.random() < p:
+            style = rng.random()
+            si = si_text(q)
+            if style < 0.7 or (style < 0.85 and si is None):
+                return (f"So the answer is \\boxed{{{ref}}}.", tok, "stop")
+            if style < 0.85:
+                return (f"In SI units: \\boxed{{{si}}}.", tok, "stop")
+            if style < 0.95:
+                return (f"Thus \\boxed{{{q['value']:.6g}}}.", tok, "stop")
+            return (f"The final answer is {ref}", tok, "stop")
+        style = rng.random()
+        if style < 0.1:
+            return (f"So \\boxed{{{q['value'] * 1.08:.6g} {q['unit']}}}.", tok, "stop")   # near miss
+        if style < 0.2 and q["unit"]:
+            return (f"So \\boxed{{{q['value']:.6g} \\text{{ cd}}^{{3}}}}.", tok, "stop")   # a unit of another kind
+        return (f"So \\boxed{{{q['value'] * rng.uniform(1.3, 3):.6g} {q['unit']}}}.", tok, "stop")
+
+    def _mc_answer(self, row, p, rng):
+        """The right letter with the problem's pass rate, else a guess: right 1/k of the time, as for a model."""
+        letters = "ABCDEFGHIJ"[:int(json.loads(row["extra_info"].get("verifier_kwargs") or "{}").get("options") or 4)]
+        ref = row["reward_model"]["ground_truth"]
+        tok = rng.randint(150, 900)
+        if rng.random() < 0.03:
+            return ("Let me think step by step " * 50, self.cfg["sampling"]["max_tokens"], "length")
+        pick = ref if rng.random() < p else rng.choice(letters)
+        if rng.random() < 0.05:
+            return (f"The answer is {pick}.", tok, "stop")   # not boxed: scores 0
+        return (f"Comparing the options, the answer is \\boxed{{{pick}}}.", tok, "stop")
+
+    def _code_answer(self, row, p, rng):
+        tests = json.loads(row["reward_model"]["ground_truth"])
+        kw = json.loads(row["extra_info"].get("verifier_kwargs") or "{}")
+        meta = json.loads(row["extra_info"].get("meta") or "{}")
+        tok = rng.randint(150, 900)
+        r = rng.random()
+        if r < 0.03:
+            return ("I am not sure how to solve this problem.", tok, "stop")
+        if r < 0.05:
+            return ("```cpp\nint main() { return 0; }\n```", tok, "stop")
+        if r < 0.06:
+            return ("```python\nwhile True:\n    pass\n```", tok, "stop")
+        items = tests.get("tests") or []
+        right = rng.random() < p
+        if right and rng.random() < 0.15 and len(items) > int(kw.get("cap") or 15):
+            cap = int(kw.get("cap") or 15)   # right only on the cap longest tests
+            size = lambda x: len(x) if isinstance(x, str) else len(json.dumps(x))
+            keep = sorted(range(len(items)), key=lambda j: (-size(items[j]["input"]), j))[:cap]
+            items = [items[j] for j in keep]
+        elif not right:
+            items = []
+        kind = tests.get("kind")
+        if kind == "assert":
+            sol = (meta.get("solution") or meta.get("completion")) if right else None
+            body = sol or "class Solution:\n    pass"
+        elif kind == "function":
+            table = {json.dumps(t["input"] if isinstance(t["input"], list) else [t["input"]]): t["output"] for t in items}
+            name = tests["fn_name"].split(".")[-1]
+            body = (f"import json\n_T = json.loads({json.dumps(json.dumps(table))})\n"
+                    f"def {name}(*args):\n    return _T.get(json.dumps(list(args)))")
+        else:
+            table = {t["input"]: t["output"] for t in items}
+            body = (f"import sys, json\n_T = json.loads({json.dumps(json.dumps(table))})\n"
+                    f"sys.stdout.write(str(_T.get(sys.stdin.read(), 'no idea')))")
+        return (f"Here is a solution.\n\n```python\n{body}\n```", tok, "stop")
 
 
 def run(cfg: dict, stage: str, shard: int, num_shards: int, fake: bool = False) -> None:
@@ -253,8 +423,10 @@ def run(cfg: dict, stage: str, shard: int, num_shards: int, fake: bool = False) 
     # touched CUDA already ("Cannot re-initialize CUDA in forked subprocess"), and loading verl's
     # reward does.
     gen = FakeGenerator(cfg) if fake else VLLMGenerator(cfg)
-    pool = _scorer(m["score_workers"])
+    pool = _scorer(int(cfg["site"]["measure"]["score_workers"]))
     out = _Writer(cfg, stage, shard, num_shards, fake)
+    with open(stage_dir(cfg, stage) / "runs.jsonl", "a") as f:
+        f.write(json.dumps(dict(provenance(cfg), stage=stage, shard=shard, num_shards=num_shards, fake=fake)) + "\n")
     max_prompt = cfg["prompt"]["max_prompt_tokens"]
     run_items = []
     for x in todo:
@@ -274,6 +446,7 @@ def run(cfg: dict, stage: str, shard: int, num_shards: int, fake: bool = False) 
         _run_chunks(cfg, stage, gen, pool, out, run_items, fake)
     out.flush(wait=True)
     pool.shutdown()
+    out.merge_own()
     print(f"shard {shard} of {num_shards} done", flush=True)
 
 
@@ -289,6 +462,7 @@ class _Writer:
         self.task = f"{os.environ.get('SLURM_ARRAY_JOB_ID', job)}_{os.environ.get('SLURM_ARRAY_TASK_ID', shard)}"
         self.tag = f"s{shard:03d}of{num_shards:03d}"
         self.pending = []           # (record, [futures]) not written yet
+        self.files = []             # this task's chunk files, merged into one when the task ends
         self.count = 0
         self.last = time.time()
         self.written = 0
@@ -308,11 +482,12 @@ class _Writer:
         records = []
         for r, futs in ready:
             for a, f in zip(r["answers"], futs):
-                a["score"] = f.result()
+                _apply_score(a, f.result())
             records.append(r)
         # unique even for two writers in one process within one second (a resumed run never overwrites a file)
         name = f"{self.stage}-{self.task}-{self.tag}-c{self.count:05d}-{int(time.time())}-{uuid.uuid4().hex[:8]}.jsonl.gz"
         write_jsonl_gz(records, self.dir / name)
+        self.files.append(self.dir / name)
         self.count += 1
         now = time.time()
         secs, self.last = now - self.last, now
@@ -320,11 +495,27 @@ class _Writer:
         answers = sum(len(r["answers"]) for r in records)
         self.written += len(records)
         with open(stage_dir(self.cfg, self.stage) / "throughput.jsonl", "a") as f:
-            f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "host": socket.gethostname(),
+            f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S%z"), "host": socket.gethostname(),
                                 "task": self.task, "problems": len(records), "answers": answers, "tokens": tokens,
-                                "gen_s": round(secs, 1), "total_s": round(secs, 1), "fake": self.fake}) + "\n")
-        print(f"{time.strftime('%H:%M:%S')} saved {len(records)} problems ({self.written} so far this task), "
+                                "gen_s": round(secs, 1), "total_s": round(secs, 1), "fake": self.fake,
+                                "gpus": self.cfg["engine"]["gpus"], "site": self.cfg["site"]["name"],
+                                "model": self.cfg["model_name"]}) + "\n")
+        print(f"{time.strftime('%H:%M:%S%z')} saved {len(records)} problems ({self.written} so far this task), "
               f"{answers} answers, {tokens / max(secs, 1e-9):.0f} tokens/s over the last {secs:.0f} s", flush=True)
+
+    def merge_own(self):
+        """One file instead of one per flush, for clusters that limit the number of files (LUMI: 2 million per
+        project). Only this task's files: other tasks may be writing next to it. The merged file is written
+        before the parts are removed; a crash in between leaves duplicates, which every reader skips."""
+        if len(self.files) < 2:
+            return
+        records = [r for f in self.files for r in read_jsonl_gz(f)]
+        name = f"{self.stage}-{self.task}-{self.tag}-merged-{int(time.time())}-{uuid.uuid4().hex[:8]}.jsonl.gz"
+        write_jsonl_gz(records, self.dir / name)
+        for f in self.files:
+            f.unlink(missing_ok=True)
+        print(f"merged {len(self.files)} files of this task into {name}", flush=True)
+        self.files = [self.dir / name]
 
 
 def _record(stage, x, ids, answers, pool):
@@ -356,7 +547,7 @@ def _run_stream(cfg, stage, gen, pool, out, run_items, fake):
 
     items = [(x["uid"], ids, x["n"], _seed(x["uid"], stage, cfg["seed"])) for x, ids in run_items]
     if fake:
-        gen.stream(items, on_done, tick, refs={x["uid"]: x["row"]["reward_model"]["ground_truth"] for x, _ in run_items})
+        gen.stream(items, on_done, tick, refs={x["uid"]: x["row"] for x, _ in run_items})
     else:
         gen.stream(items, on_done, tick)
 
@@ -370,7 +561,7 @@ def _run_chunks(cfg, stage, gen, pool, out, run_items, fake):
         ns = [x["n"] for x, _ in chunk]
         seeds = [_seed(x["uid"], stage, cfg["seed"]) for x, _ in chunk]
         if fake:
-            outs = gen.generate(prompts, ns, seeds, refs=[x["row"]["reward_model"]["ground_truth"] for x, _ in chunk],
+            outs = gen.generate(prompts, ns, seeds, refs=[x["row"] for x, _ in chunk],
                                 uids=[x["uid"] for x, _ in chunk])
         else:
             outs = gen.generate(prompts, ns, seeds)
@@ -379,28 +570,76 @@ def _run_chunks(cfg, stage, gen, pool, out, run_items, fake):
         out.flush(wait=True)
 
 
+def rates(cfg: dict, stage: str) -> dict | None:
+    """Measured throughput of a stage for this site and model: answers and tokens per GPU-hour and per task-hour.
+    Older records without a GPU count are read as one GPU (the GB10 tasks)."""
+    tp = stage_dir(cfg, stage) / "throughput.jsonl"
+    if not tp.exists():
+        return None
+    recs = [json.loads(line) for line in open(tp) if line.strip()]
+    recs = [r for r in recs if not r.get("fake")] or recs
+    here = [r for r in recs if r.get("site", cfg["site"]["name"]) == cfg["site"]["name"]] or recs
+    if not here:
+        return None
+    task_s = sum(r["total_s"] for r in here)
+    gpu_s = sum(r["total_s"] * r.get("gpus", 1) for r in here)
+    ans, tok = sum(r["answers"] for r in here), sum(r["tokens"] for r in here)
+    return {"answers": ans, "tokens": tok, "task_hours": task_s / 3600, "gpu_hours": gpu_s / 3600,
+            "answers_per_gpu_hour": ans / max(gpu_s, 1e-9) * 3600, "answers_per_task_hour": ans / max(task_s, 1e-9) * 3600,
+            "tokens_per_gpu_s": tok / max(gpu_s, 1e-9), "fake": any(r.get("fake") for r in here),
+            "sites": sorted({r.get("site", "?") for r in recs})}
+
+
 def status(cfg: dict) -> None:
-    """Progress of each stage, measured throughput and the time left on 1-3 nodes."""
+    """Progress of each stage, measured throughput and the time left with 1 to site.measure.max_tasks tasks."""
+    e, site = cfg["engine"], cfg["site"]
+    print(f"{cfg['name']} / {cfg['model_name']} on {site['name']}: one task = one vLLM instance on {e['gpus']} GPU(s)")
     for stage in all_stages(cfg):
         try:
             items = stage_items(cfg, stage)
-        except SystemExit as e:
-            print(f"stage {stage}: {e}")
+        except SystemExit as err:
+            print(f"stage {stage}: {err}")
             continue
         done = done_uids(cfg, stage)
         need = sum(x["n"] for x in items if x["uid"] not in done)
-        tp = stage_dir(cfg, stage) / "throughput.jsonl"
-        rate = None
-        if tp.exists():
-            recs = [json.loads(line) for line in open(tp) if line.strip()]
-            recs = [r for r in recs if not r.get("fake")] or recs
-            if recs:
-                rate = sum(r["answers"] for r in recs) / max(sum(r["total_s"] for r in recs), 1e-9)   # per node
+        r = rates(cfg, stage)
         left = f"{need} answers left"
-        if rate:
-            hours = need / rate / 3600
-            left += f"; at {rate * 3600:.0f} answers/h per node: {hours:.1f} h on 1 node, {hours / 2:.1f} on 2, {hours / 3:.1f} on 3"
+        if r and need:
+            hours = need / r["answers_per_task_hour"]
+            tasks = sorted({1, max(int(site["measure"]["max_tasks"]), 1)})
+            left += (f"; at {r['answers_per_gpu_hour']:.0f} answers per GPU-hour: "
+                     + ", ".join(f"{hours / t:.1f} h with {t} task{'s' if t > 1 else ''}" for t in tasks)
+                     + f" ({need / r['answers_per_gpu_hour']:.1f} GPU-hours)")
         print(f"stage {stage}: {len(done & {x['uid'] for x in items})} of {len(items)} problems measured, {left}")
+
+
+def compact(cfg: dict, stage: str) -> None:
+    """Merge all chunk files of a stage into one (fewer files on clusters with file quotas). Run only when no
+    measurement task of this stage is running. Duplicates (a problem measured twice) keep the first copy."""
+    files = chunk_files(cfg, stage)
+    if len(files) < 2:
+        print(f"stage {stage}: {len(files)} file(s), nothing to merge")
+        return
+    seen, records = set(), []
+    for f in files:
+        for r in read_jsonl_gz(f):
+            if r["uid"] not in seen:
+                seen.add(r["uid"])
+                records.append(r)
+    out = stage_dir(cfg, stage) / "chunks" / f"{stage}-compact-{int(time.time())}-{uuid.uuid4().hex[:8]}.jsonl.gz"
+    write_jsonl_gz(records, out)
+    for f in files:
+        f.unlink()
+    print(f"stage {stage}: merged {len(files)} files into {out.name} ({len(records)} problems)")
+
+
+def stage_shards(cfg: dict, stage: str) -> tuple[int, int]:
+    """(tasks to submit, problems still to measure) for a stage."""
+    items = stage_items(cfg, stage)
+    done = done_uids(cfg, stage)
+    left = sum(1 for x in items if x["uid"] not in done)
+    shards = max(1, -(-left // int(cfg["measure"]["shard_problems"]))) if left else 0
+    return shards, left
 
 
 def rescore(cfg: dict, stage: str) -> None:
@@ -409,10 +648,12 @@ def rescore(cfg: dict, stage: str) -> None:
     score_prev. Run when no measurement job of this stage is writing."""
     from .common import read_parquet as _rp
 
-    pool = {r["extra_info"]["uid"]: r for r in _rp(workdir(cfg) / "pool.parquet")}
+    pool = {r["extra_info"]["uid"]: r for r in _rp(pooldir(cfg) / "pool.parquet")}
     files = chunk_files(cfg, stage)
     changed = total = 0
-    with _scorer(cfg["measure"]["score_workers"]) as ex:
+    print(f"stage {stage}: rescoring the answers in {len(files)} files (code answers run their tests again: minutes)",
+          flush=True)
+    with _scorer(int(cfg["site"]["measure"]["score_workers"])) as ex:
         for f in files:
             recs = read_jsonl_gz(f)
             jobs, where = [], []
@@ -424,22 +665,15 @@ def rescore(cfg: dict, stage: str) -> None:
                 for ai, a in enumerate(r["answers"]):
                     jobs.append((row["data_source"], a["text"], row["reward_model"]["ground_truth"], extra))
                     where.append((ri, ai))
-            for (ri, ai), s in zip(where, ex.map(_score, jobs)):
+            for (ri, ai), d in zip(where, ex.map(_score, jobs)):
                 a = recs[ri]["answers"][ai]
                 total += 1
-                if s != a["score"]:
+                if total % 250 == 0:
+                    print(f"  {time.strftime('%H:%M:%S%z')} stage {stage}: {total} answers rescored, {changed} changed so far",
+                          flush=True)
+                if d["score"] != a["score"]:
                     changed += 1
                     a["score_prev"] = a["score"]
-                    a["score"] = s
+                _apply_score(a, d)
             write_jsonl_gz(recs, f)
     print(f"stage {stage}: rescored {total} answers in {len(files)} files, {changed} changed")
-
-
-def plan_shards(cfg: dict, stage: str) -> None:
-    """One line for curate/submit_measure.sh: <shards> <max_nodes> <time> <model> <problems left>."""
-    items = stage_items(cfg, stage)
-    done = done_uids(cfg, stage)
-    left = sum(1 for x in items if x["uid"] not in done)
-    m = cfg["measure"]
-    shards = max(1, -(-left // int(m["shard_problems"]))) if left else 0
-    print(shards, m["max_nodes"], m["time"], cfg["model"], left)

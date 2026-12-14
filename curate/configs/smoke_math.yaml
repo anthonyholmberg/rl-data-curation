@@ -1,0 +1,32 @@
+# Math smoke set: 300 problems from two sources, the same prompt and sampling as math_v1. Two uses:
+#  - a new site or setup: checks the plumbing end to end (downloads, jobs, vLLM, reward, resume) in ~1 GPU-hour,
+#    and measures answers per GPU-hour, which sizes a real campaign (report.md, "Compute");
+#  - a new model: the same frozen problems measured for every model (--model), side by side with
+#    `bin/curate compare-models` (smoke/README.md).
+# The first `pool` builds the pool from the sources; `bin/curate freeze curate/configs/smoke_math.yaml` then saves it
+# to smoke/sets/, and every later `pool` (any model, any cluster) uses exactly those problems.
+name: smoke_math
+model: prelude-9b
+frozen_pool: smoke/sets/smoke_math_v1.parquet
+sampling: {temperature: 1.0, top_p: 1.0, max_tokens: 4096}
+target: {group_size: 8}
+sources:
+  - {name: dapo, path: open-r1/DAPO-Math-17k-Processed, config: en, problem: prompt, answer: solution,
+     max_problems: 150}
+  - {name: deepmath, path: zwhe99/DeepMath-103K, problem: question, answer: final_answer, meta: [difficulty, topic],
+     difficulty: {field: difficulty, kind: level}, max_problems: 150, strata: 3}
+decontaminate:
+  evalsets:   # (the first version had these under `sets:`, which was silently ignored)
+    - {name: math500, path: HuggingFaceH4/MATH-500, split: test, fields: [problem]}
+    - {name: aime24, path: HuggingFaceH4/aime_2024, split: train, fields: [problem]}
+stage_a: {n: 4}
+stage_b: {n: 8, min_band_prob: 0.25}
+# two sources: the default max_source_share 0.35 would leave only 70 eligible (first smoke run)
+select: {target_size: 100, heldout_size: 32, max_source_share: 0.5}
+measure: {shard_problems: 150, chunk_problems: 50}
+# the group-size check on the whole smoke set: mixed groups at G = 1..32, measured
+scaling: {sample_size: 300, answers: 32, group_sizes: [1, 2, 4, 8, 16, 32]}
+test_sets:
+  per_set: 32
+  sets:
+    - {name: math500, path: HuggingFaceH4/MATH-500, split: test, problem: problem, answer: answer, verifier: math}

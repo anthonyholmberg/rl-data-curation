@@ -1,0 +1,147 @@
+# Science smoke set: 300 problems, the science counterpart of smoke_math / smoke_code (same model, sampling and
+# stages), for the same two uses: plumbing and throughput on a new site, and the standard first measurement of a new
+# model (smoke/README.md). It also answers the open questions of the science pipeline (docs/science.md):
+#  (a) which kinds of answers give real learning signal: numbers with units, expressions, multiple choice with
+#      4-5 or 10 options, multiple choice turned open. Fixed quotas per kind; report.md "Science: pass rates by
+#      answer kind";
+#  (b) does multiple-choice signal survive a chance correction (a model that knows nothing is right 1/k of the
+#      time)? "Multiple choice: chance correction" shows raw and corrected expected mixed groups side by side;
+#  (c) which tolerance: every numeric answer's relative error is saved, "Science: tolerance" shows pass rates and
+#      mixed problems at 0.5% .. 10%; "Science: units" how answers write their units.
+# The first `pool` builds it from the sources (downloads ~1.3 GB: OpenScience's 4-option file is 1 GB; the reference
+# audit runs on the CPUs, a few minutes); then `bin/curate freeze curate/configs/smoke_science.yaml` saves it to
+# smoke/sets/ for every later model and cluster. Licenses: WebInstruct-verified apache-2.0, WildSci and OpenScience
+# CC BY 4.0. Left out for NC licenses: TextbookReasoning/MegaScience, SCP-116K, facebook/principia-collection.
+#
+#   C=curate/configs/smoke_science.yaml
+#   bin/curate fetch $C && bin/curate pool $C       # send the pool output before measuring: it's the format test
+#   bin/curate freeze $C
+#   bin/curate doctor $C --gpu && bin/curate submit-measure $C A
+#   bin/curate plan-b $C && bin/curate submit-measure $C B
+#   bin/curate estimate $C && bin/curate select $C && bin/curate report $C
+name: smoke_science
+model: prelude-9b
+frozen_pool: smoke/sets/smoke_science_v1.parquet
+sampling: {temperature: 1.0, top_p: 1.0, max_tokens: 4096}
+target: {group_size: 8}
+problems: {max_chars: 4000}
+# a 10-option question runs longer than a math problem. The GRPO run's data.max_prompt_length must be at least this
+prompt: {max_prompt_tokens: 1536}
+science:
+  rel_tol: 0.02                 # the tolerance experiment reads every answer's relative error whatever is set here
+  round_tol: true
+  units: convert
+  mc: {chance_correction: true}
+sources:
+  # TIGER-Lab/WebInstruct-verified (apache-2.0, 229k; questions from the web, short answers labelled with answer_type,
+  # category and difficulty). Science categories only, one entry per kind of answer so that each gets its quota.
+  # Answers are free text ("8.4 x 10-2 M", "48 degrees Celcius"): the reward reads number and unit.
+  - name: wi_physics
+    path: TIGER-Lab/WebInstruct-verified
+    split: train
+    problem: question
+    answer: answer
+    verifier: science
+    meta: [category, answer_type, difficulty]
+    where: {category: Physics, answer_type: {in: [Float, Integer, Percentage, Fraction]}}
+    kinds: [number_unit, number, number_other_unit]
+    difficulty: &wi_difficulty {field: difficulty, kind: level,
+                                map: {Primary School: 1, Junior High School: 2, Senior High School: 3, University: 4, PhD: 5}}
+    strata: 4
+    max_problems: 85
+  - name: wi_chemistry
+    path: TIGER-Lab/WebInstruct-verified
+    split: train
+    problem: question
+    answer: answer
+    verifier: science
+    meta: [category, answer_type, difficulty]
+    where: {category: Chemistry, answer_type: {in: [Float, Integer, Percentage, Fraction]}}
+    kinds: [number_unit, number, number_other_unit]
+    difficulty: *wi_difficulty
+    strata: 4
+    max_problems: 55
+  - name: wi_bio_eng
+    path: TIGER-Lab/WebInstruct-verified
+    split: train
+    problem: question
+    answer: answer
+    verifier: science
+    meta: [category, answer_type, difficulty]
+    where: {category: {in: [Biology, Engineering, Other STEM]}, answer_type: {in: [Float, Integer, Percentage, Fraction]}}
+    kinds: [number_unit, number, number_other_unit]
+    max_problems: 15
+  # symbolic answers (math-verify decides): physics and chemistry formulas such as v = \sqrt{2gh}
+  - name: wi_expression
+    path: TIGER-Lab/WebInstruct-verified
+    split: train
+    problem: question
+    answer: answer
+    verifier: science
+    meta: [category, answer_type, difficulty]
+    where: {category: {in: [Physics, Chemistry]}, answer_type: Expression}
+    kinds: [expression]
+    max_problems: 45
+  # WebInstruct's own multiple choice (exam questions, usually 4-5 options written in the question, letters a-e)
+  - name: wi_mc
+    path: TIGER-Lab/WebInstruct-verified
+    split: train
+    problem: question
+    answer: answer
+    verifier: mcqa
+    meta: [category, difficulty]
+    where: {category: {in: [Physics, Chemistry, Biology]}, answer_type: Multiple Choice}
+    max_problems: 20
+  # JustinTX/WildSci (CC BY 4.0, 56.8k): 10-option questions generated from Nature Communications papers, answers
+  # checked by a vote of several models: voting_type all_aligned (13.6k: every model picked the answer),
+  # majority_aligned (11.7k), majority_divergent (16.2k), all_divergent (15.3k; the last two: the vote disagreed
+  # with the answer, left out). Two entries, so the report shows whether unanimous questions are too easy.
+  - name: wildsci_all
+    path: JustinTX/WildSci
+    split: train
+    problem: question
+    options: options              # a struct {A: ..., J: ...}, written under the question as "A. ..." lines
+    answer: answer
+    verifier: mcqa
+    meta: [discipline, nc_subdomain, voting_type]
+    where: {voting_type: all_aligned}
+    max_problems: 25
+  - name: wildsci_majority
+    path: JustinTX/WildSci
+    split: train
+    problem: question
+    options: options
+    answer: answer
+    verifier: mcqa
+    meta: [discipline, nc_subdomain, voting_type]
+    where: {voting_type: majority_aligned}
+    max_problems: 25
+  # nvidia/OpenScience (CC BY 4.0): synthetic 4-option science questions, answers by DeepSeek-R1 majority vote
+  # ("The answer is ($\boxed{D}$)" at the end of `output`). The 1 GB file of the four; questions whose options are all
+  # numbers become open questions (mc_open), unless they point at their options ("which of the following").
+  - name: openscience
+    path: nvidia/OpenScience
+    config: OS-Q2.5-32B-4
+    split: train
+    problem: input
+    answer: output
+    answer_from: boxed
+    verifier: mcqa
+    science: {mc: {to_open: true}}
+    max_problems: 30
+decontaminate:
+  evalsets:
+    # GPQA is gated: accept its terms on Hugging Face (token in ~/.hf_token), or it is reported as not checked
+    - {name: gpqa, path: Idavidrein/gpqa, config: gpqa_extended, split: train, fields: [Question]}
+    - {name: mmlu_pro, path: TIGER-Lab/MMLU-Pro, split: test, fields: [question]}
+    - {name: mmlu, path: cais/mmlu, config: all, split: test, fields: [question]}
+    - {name: supergpqa, path: m-a-p/SuperGPQA, split: train, fields: [question]}
+    - {name: scibench, path: xw27/scibench, split: train, fields: [problem_text]}
+    - {name: olympiadbench_physics, path: Hothan/OlympiadBench, config: OE_TO_physics_en_COMP, split: train,
+       fields: [question]}
+    - {name: webinstruct_test, path: TIGER-Lab/WebInstruct-verified, split: test, fields: [question]}
+stage_a: {n: 4}
+stage_b: {n: 8, min_band_prob: 0.25}
+select: {target_size: 100, heldout_size: 32, max_source_share: 0.5}
+measure: {shard_problems: 150, chunk_problems: 50}
+scaling: {sample_size: 300, answers: 32, group_sizes: [1, 2, 4, 8, 16, 32]}

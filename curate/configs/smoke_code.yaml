@@ -1,0 +1,63 @@
+# Code smoke set: 300 Python problems, the code counterpart of smoke_math (same model, sampling and stages), for
+# the same two uses: plumbing and throughput on a new site, and the standard first measurement of a new model
+# (smoke/README.md). It also answers the two open questions of the code pipeline (docs/code.md):
+#  (a) score with the 15 longest tests or with all of them? Every answer is run on both (the 15 longest first),
+#      report.md "Code: 15 longest tests or all tests" compares the verdicts;
+#  (b) stdin/stdout programs or function-style problems? Fixed quotas of each kind (plus LeetCode's assert checks),
+#      compared in "Code: pass rates by kind of tests".
+# The first `pool` builds it from the sources (and runs the reference audit: CPU, a few minutes); then
+# `bin/curate freeze curate/configs/smoke_code.yaml` saves it to smoke/sets/ for every later model and cluster.
+name: smoke_code
+model: prelude-9b
+frozen_pool: smoke/sets/smoke_code_v1.parquet
+sampling: {temperature: 1.0, top_p: 1.0, max_tokens: 4096}
+target: {group_size: 8}
+problems: {max_chars: 6000}       # statement + starter code; longer prompts are rare and slow to answer
+# statements with examples and starter code run longer than math problems. The GRPO run's data.max_prompt_length
+# must be at least this, or the trainer drops the longest selected problems
+prompt: {max_prompt_tokens: 2048}
+code:
+  cap: 15
+  score_with: all                 # the experiment reads both verdicts whichever is used here
+  max_tests: 50
+  time_limit: 6.0                 # per test when the dataset gives none (DeepCoder doesn't); x time_factor ...
+  time_factor: 3.0                # ... for a dataset's own limits, set for C++ (Python is slower)
+sources:
+  # DeepCoder's TACO subset (problem, tests: JSON {inputs, outputs, fn_name}); no reference solutions, so the
+  # audit runs only the trivial programs. Listed twice, so that each kind gets its quota.
+  - {name: taco_stdio, path: agentica-org/DeepCoder-Preview-Dataset, config: taco, split: train, problem: problem,
+     answer_from: tests, verifier: code, tests: {field: tests, only: stdio}, max_problems: 75}
+  - {name: taco_function, path: agentica-org/DeepCoder-Preview-Dataset, config: taco, split: train,
+     problem: problem, answer_from: tests, verifier: code, tests: {field: tests, only: function}, max_problems: 75}
+  # DeepCoder's PrimeIntellect subset (tests: JSON list of {type, fn_name, input, output}), both kinds as they come
+  - {name: primeintellect, path: agentica-org/DeepCoder-Preview-Dataset, config: primeintellect, split: train,
+     problem: problem, answer_from: tests, verifier: code, tests: {field: tests}, max_problems: 75}
+  # LeetCodeDataset (apache-2.0): the dataset's own check(candidate) asserts, starter code, a reference solution
+  # that the audit runs. Train split only (test = problems after July 2024, an evaluation set).
+  - name: leetcode
+    path: newfacade/LeetCodeDataset
+    split: train
+    problem: problem_description
+    answer_from: tests
+    verifier: code
+    tests: {format: assert, field: test, entry_point_field: entry_point, prelude_field: prompt}
+    starter: starter_code
+    gold: completion
+    meta: [difficulty, task_id]
+    difficulty: {field: difficulty, kind: level, map: {Easy: 1, Medium: 2, Hard: 3}}
+    strata: 3
+    max_problems: 75
+decontaminate:
+  statement_only: true            # compare statements without their shared input/output boilerplate
+  evalsets:
+    - {name: humaneval, path: openai/openai_humaneval, split: test, fields: [prompt]}
+    - {name: mbpp, path: google-research-datasets/mbpp, config: full, split: test, fields: [text]}
+    - {name: leetcode_test, path: newfacade/LeetCodeDataset, split: test, fields: [problem_description]}
+    - {name: lcb_v5, path: agentica-org/DeepCoder-Preview-Dataset, config: lcbv5, split: test, fields: [problem]}
+    - {name: codeforces, path: agentica-org/DeepCoder-Preview-Dataset, config: codeforces, split: test,
+       fields: [problem]}
+stage_a: {n: 4}
+stage_b: {n: 8, min_band_prob: 0.25}
+select: {target_size: 100, heldout_size: 32, max_source_share: 0.5}
+measure: {shard_problems: 150, chunk_problems: 50}
+scaling: {sample_size: 300, answers: 32, group_sizes: [1, 2, 4, 8, 16, 32]}

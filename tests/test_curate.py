@@ -3,8 +3,8 @@ real grpo/reward.py, and curate.measure.FakeGenerator in place of vLLM. Checks e
 matter: duplicates, contamination, answer types, unscoreable references, interrupted measurement + resume
 with a different shard count, stage B planning, posteriors, selection constraints, report, test sets.
 
-Run inside the image from the repo root (CPU only, ~1-2 min):
-    cluster/in_container.sh python tests/test_curate.py
+Run in the site's runtime from the repo root (CPU only, ~1 min):
+    bin/curate run python3 tests/test_curate.py
 Without verl installed (e.g. a laptop), with the stand-in in tests/stubs:
     PYTHONPATH=tests/stubs python3 tests/test_curate.py
 """
@@ -69,7 +69,7 @@ def make_data(tmp: Path):
 
 def make_config(tmp: Path) -> dict:
     cfg = {
-        "name": "test", "workdir": str(tmp / "work"), "source_cache": str(tmp / "cache"), "model": "fake",
+        "name": "test", "workdir": str(tmp / "work"), "source_cache": str(tmp / "cache"), "model": str(tmp / "fake-model"),
         "sources": [
             {"name": "s1", "kind": "json", "path": str(tmp / "s1.jsonl"), "problem": "q", "answer": "a",
              "meta": ["level"], "difficulty": {"field": "level", "kind": "level"}, "where": {"keep": "yes"},
@@ -86,7 +86,7 @@ def make_config(tmp: Path) -> dict:
         "stage_a": {"n": 4},
         "stage_b": {"n": 8, "min_band_prob": 0.25},
         "select": {"target_size": 120, "heldout_size": 20, "max_source_share": 0.7},
-        "measure": {"chunk_problems": 40, "shard_problems": 100, "score_workers": 4},
+        "measure": {"chunk_problems": 40, "shard_problems": 100},
         "test_sets": {"per_set": 10, "sets": [
             {"name": "valset", "kind": "parquet", "path": str(tmp / "val.parquet"), "split": "train",
              "problem": "q", "answer": "a", "verifier": "gsm8k"}]},
@@ -110,7 +110,9 @@ def main():
     try:
         make_data(tmp)
         cfg = make_config(tmp)
-        wd = config.workdir(cfg)
+        wd = config.workdir(cfg)      # the model's folder: measurements, estimates, selection
+        pd = config.pooldir(cfg)      # the campaign's folder: the pool
+        check(wd == pd / "fake-model", f"per-model folder ({wd})")
 
         # ---- pool
         st = pool.build(cfg)
@@ -127,7 +129,7 @@ def main():
         check(s1.get("reward_unparseable", 0) == 1, f"unparseable reference caught by the reward audit ({s1})")
         check("error" in st["evalsets"]["missing_eval"], "a missing evaluation set is reported, not fatal")
         check(s1["pool"] == 400 and s2["pool"] == 150, f"pool sizes 400 + 150 ({s1['pool']}, {s2['pool']})")
-        rows = read_parquet(wd / "pool.parquet")
+        rows = read_parquet(pd / "pool.parquet")
         lv = [json.loads(r["extra_info"]["meta"])["level"] for r in rows if r["data_source"] == "s1"]
         check(min(lv.count(f"Level {i}") for i in range(1, 6)) >= 70, "s1 keeps all 5 levels")
         from curate.sources import stratified_sample
@@ -135,7 +137,7 @@ def main():
         pick = stratified_sample(cands, 100, 5, 0)
         per = [sum(min(int(c["difficulty"] * 5), 4) == b for c in pick) for b in range(5)]
         check(len(pick) == 100 and per == [20] * 5, f"stratified sample: even over difficulty bins ({per})")
-        check(set(rows[0]["extra_info"]) == {"verifier", "split", "index", "uid", "source", "meta"}, "row schema")
+        check(set(rows[0]["extra_info"]) == {"verifier", "split", "index", "uid", "source", "meta", "verifier_kwargs"}, "row schema")
 
         # ---- stage A, interrupted: shard 0 of 3 runs (in chunks, the fallback), then a streaming task is killed
         # half-way, then the rest with one shard
@@ -299,7 +301,7 @@ def main():
         vd = config.seldir(vcfg)
         check(vcfg["name"] == "test" and len(vcfg["sources"]) == 2 and vcfg["target"]["group_size"] == 16
               and vcfg["select"]["max_source_share"] == 0.7, "a config with base: inherits everything it doesn't set")
-        check(vd == wd / "selections" / "g16" and config.label(vcfg) == "test-g16", f"variant folder and label ({vd})")
+        check(vd == wd / "selections" / "g16" and config.label(vcfg) == "test-fake-model-g16", f"variant folder and label ({vd})")
         before = (wd / "train.parquet").read_bytes()
         vest = estimate.estimate(vcfg, quiet=True)
         vsel = select.select(vcfg)
@@ -324,7 +326,7 @@ def main():
         check(mb.get("problems", 0) > 0 and mb["answers_used"] == 16, "random baseline measured from all its answers")
         check((vd / "scaling_C16.json").exists(), "variant scaling results in the variant's folder")
         vtext = report.build(vcfg)
-        check("test-g16" in vtext and "Measured on the selection" in vtext and "neutral" in vtext,
+        check("test-fake-model-g16" in vtext and "Measured on the selection" in vtext and "neutral" in vtext,
               "variant report: label, measured selection, neutral held-out")
 
         # ---- answer audit helpers

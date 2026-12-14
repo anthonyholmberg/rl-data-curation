@@ -2,7 +2,9 @@
 
 Sections: settings, funnel per source, pass rates (stage A), measured pass rate against the source's own
 difficulty label (to prefilter harder next time), the reward audit (references and answers, with examples),
-stage B, the selection, and compute. Each part is skipped if its stage hasn't run yet.
+stage B, code (curate/report_code.py: tests, kinds, the cap experiment, failures), science (curate/report_science.py:
+answer kinds, tolerance, units, the multiple-choice chance correction), the selection, and compute.
+Each part is skipped if its stage hasn't run yet.
 """
 from __future__ import annotations
 
@@ -10,18 +12,20 @@ import json
 import time
 from collections import Counter, defaultdict
 
+from . import report_code, report_science
 from .common import read_jsonl_gz, read_parquet
-from .config import label, seldir, workdir
+from .config import label, pooldir, seldir, workdir
 from .estimate import load_answers
-from .measure import stage_dir
 
-FUNNEL = [("loaded", "loaded"), ("filtered_out", "filters"), ("no_answer", "no answer"), ("bad_length", "length"),
-          ("needs_figure", "figure"), ("answer_type_out", "answer type"), ("dup_exact", "dup exact"),
+FUNNEL = [("loaded", "loaded"), ("tests_other_kind", "other kind"), ("filtered_out", "filters"), ("no_answer", "no answer"), ("bad_length", "length"),
+          ("needs_figure", "figure"), ("answer_type_out", "answer type"), ("mc_dropped", "MC checks"),
+          ("dup_exact", "dup exact"),
           ("dup_near", "dup near"), ("contaminated_exact", "contam. exact"), ("contaminated_ngram", "contam. 13-gram"),
           ("contaminated_near", "contam. near"), ("clean", "clean"), ("sampled", "sampled"),
           ("reward_unscoreable", "ref unscoreable"), ("reward_unparseable", "ref unparseable"),
           ("reward_too_lenient", "ref too lenient"),
-          ("reward_error", "ref error"), ("pool", "pool")]
+          ("reward_error", "ref error"), ("tests_dropped", "tests dropped"), ("code_ref_dropped", "code ref dropped"),
+          ("pool", "pool")]
 
 
 def _table(header, rows):
@@ -40,18 +44,39 @@ def build(cfg: dict) -> str:
          f"Generated {time.strftime('%Y-%m-%d %H:%M')} from `{sd}` (config `{cfg['config_path']}`).", ""]
     s, g = cfg["sampling"], cfg["target"]["group_size"]
     L += ["## Settings", "",
-          f"- model: `{cfg['model']}`",
+          f"- model: `{cfg['model_name']}` (`{cfg['model']}`"
+          + (f", revision `{cfg['model_profile']['revision']}`" if cfg['model_profile'].get('revision') else "") + ")",
+          f"- vLLM instance: {cfg['engine']['gpus']} GPU(s) (TP {cfg['engine']['tensor_parallel_size']}, "
+          f"PP {cfg['engine']['pipeline_parallel_size']}), site settings from `{cfg['site']['name']}`",
           f"- sampling: temperature {s['temperature']}, top_p {s['top_p']}, answers up to {s['max_tokens']} tokens "
           f"(cut-off answers score 0), chat template {cfg['prompt']['chat_template_kwargs']}",
-          f"- instruction: `{cfg['prompt']['instruction'].strip()}`",
+          ] + ([f"- instruction (math): `{cfg['prompt']['instruction'].strip()}`"] if _has_math(cfg) else []) + \
+        ([f"- instruction (code, {k} tests; a source's own prompt.instruction wins): `{t.strip()}`"
+          for k, t in cfg["code"]["instructions"].items()]
+         + [f"- code tests: scored with `{cfg['code']['score_with']}` (cap {cfg['code']['cap']} longest first), "
+            f"{cfg['code']['time_limit']} s per test when the dataset has no limit (x{cfg['code']['time_factor']} on "
+            f"its own), {cfg['code']['memory_mb']} MB"] if _has_code(cfg) else []) + \
+        ([f"- instruction (science, {k}; a source's own prompt.instruction wins): `{t.strip()}`"
+          for k, t in cfg["science"]["instructions"].items()]
+         + [f"- science answers: relative error up to {cfg['science']['rel_tol']:.1%}"
+            + (f" (or what rounds to the reference, at most {cfg['science']['max_round_tol']:.0%})"
+               if cfg['science'].get('round_tol') else "")
+            + f", units `{cfg['science']['units']}`; multiple choice "
+            + ("chance-corrected" if cfg["science"]["mc"].get("chance_correction", True) else "not chance-corrected")]
+         if _has_science(cfg) else []) + [
           f"- target run: groups of {g} answers; stage A {cfg['stage_a']['n']} answers per problem, stage B "
           f"{cfg['stage_b']['n']} more; learnable band {cfg['stage_b']['band']}", ""]
 
-    ps = wd / "pool_stats.json"
+    ps = pooldir(cfg) / "pool_stats.json"
     if ps.exists():
         st = json.loads(ps.read_text())
         L += ["## Funnel per source", "",
               "Counts drop out left to right; `pool` is what stage A measures.", ""]
+        for v in st["sources"].values():   # code: details in the code section
+            v["tests_dropped"] = sum(x for k, x in v.items() if k.startswith("tests_") and k != "tests_other_kind")
+            v["code_ref_dropped"] = sum(v.get(k, 0) for k, _ in report_code.POOL_KEYS if k.startswith("reward_")
+                                        and k != "reward_too_lenient")
+            v["mc_dropped"] = sum(x for k, x in v.items() if k.startswith("mc_") and k != "mc_dropped")
         cols = [k for k, _ in FUNNEL if any(v.get(k) for v in st["sources"].values())]
         names = dict(FUNNEL)
         L += _table(["source"] + [names[c] for c in cols],
@@ -61,18 +86,24 @@ def build(cfg: dict) -> str:
         L += ["", f"Decontaminated against: {', '.join(f'{k} ({v})' for k, v in ok.items()) or 'nothing'}."]
         if bad:
             L += ["", "**Not checked (failed to load):** " + "; ".join(f"{k}: {v['error']}" for k, v in bad.items())]
-        L += ["", "Reference answer types per source (before filtering):", ""]
-        types = sorted({t for v in st["answer_types"].values() for t in v})
-        L += _table(["source"] + types, [[n] + [v.get(t, 0) for t in types] for n, v in st["answer_types"].items()])
-        ex = wd / "pool_dropped_examples.jsonl.gz"
+        other = {s["name"] for s in cfg["sources"] if s.get("verifier") in ("code", "science", "mcqa")}
+        math_types = {n: v for n, v in st["answer_types"].items() if n not in other}
+        if math_types:
+            L += ["", "Reference answer types per source (before filtering):", ""]
+            types = sorted({t for v in math_types.values() for t in v})
+            L += _table(["source"] + types, [[n] + [v.get(t, 0) for t in types] for n, v in math_types.items()])
+        ex = pooldir(cfg) / "pool_dropped_examples.jsonl.gz"
         if ex.exists():
             rows = [r for r in read_jsonl_gz(ex) if r["reason"].startswith("reward_")]
             if rows:
                 L += ["", "References the reward fails (examples; worth a look, they may point at a reward bug):", ""]
                 for r in rows[:12]:
-                    L.append(f"- {r['source']} `{r['reason']}` answer `{r['answer']}` {r['detail']}: "
+                    ans = r["answer"] if len(str(r["answer"])) < 80 else str(r["answer"])[:60] + "..."
+                    L.append(f"- {r['source']} `{r['reason']}` answer `{ans}` {r['detail']}: "
                              f"{r['problem'][:160]!r}")
         L.append("")
+        L += report_code.pool_lines(cfg, st)
+        L += report_science.pool_lines(cfg, st)
 
     est_path = sd / "estimates.parquet"
     if not est_path.exists():
@@ -127,11 +158,23 @@ def build(cfg: dict) -> str:
               "reference has one part's answer. All three are left out of the selection.", ""]
         sts = sorted({k for _, k in status})
         L += _table(["source"] + sts, [[src] + [status[(src, k)] for k in sts] for src in sorted(by)]) + [""]
+        mest = [e for e in est if e.get("verifier", "math") in ("math", "gsm8k")]
         tot_n = max(sum(e["n"] for e in est), 1)
-        L += [f"Over all answers: {sum(e['possible_misses'] for e in est) / tot_n:.1%} possible reward misses, "
-              f"{sum(e['score_errors'] for e in est) / tot_n:.2%} reward errors, "
-              f"{sum(e['right_unboxed'] for e in est) / tot_n:.1%} scored right without a \\boxed{{}} answer.", ""]
-        examples = _miss_examples(cfg, [e["uid"] for e in est if e["possible_misses"]][:200], 8)
+        L += [f"Over all answers: {sum(e['score_errors'] for e in est) / tot_n:.2%} reward errors"
+              + (f"; math answers: {sum(e['possible_misses'] for e in mest) / max(sum(e['n'] for e in mest), 1):.1%} "
+                 f"possible reward misses, {sum(e['right_unboxed'] for e in mest) / max(sum(e['n'] for e in mest), 1):.1%} "
+                 "scored right without a \\boxed{} answer" if mest else "") + ".", ""]
+        if any(e.get("verifier") == "code" for e in est):
+            L += ["Code problems: `reward_error` = the test runner failed on many answers, `reward_suspect` = many "
+                  "answers wrong only by letter case or whitespace (the math checks don't apply).", ""]
+        if any(e.get("verifier") == "science" for e in est):
+            L += ["Science problems: `reward_suspect` = many near misses (a number just outside the tolerance, or right "
+                  "in a unit of another kind); `multi_part` = most answers box several different values.", ""]
+        examples = _miss_examples(cfg, [e["uid"] for e in est if e["possible_misses"] and e.get("verifier", "math") in ("math", "gsm8k")][:200], 8)
+        sci_ex = _science_miss_examples(cfg, [e["uid"] for e in est if e["possible_misses"] and e.get("verifier") == "science"][:200], 8)
+        if sci_ex:
+            L += ["Examples of science near misses (a case for tests/test_reward.py if the reward is wrong):", ""]
+            L += [f"- [{src}] reference `{ref}`: answer `{ans}` ({how})" for src, ref, ans, how in sci_ex] + [""]
         if examples:
             L += ["Examples of possible misses (add a case to tests/test_reward.py if the reward is wrong):", ""]
             L += [f"- [{src}] reference `{ref}`: ...{tail!r}" for src, ref, tail in examples] + [""]
@@ -146,6 +189,8 @@ def build(cfg: dict) -> str:
                   f"{len(b)} problems got {cfg['stage_b']['n']} more answers. Of those with 0 of {na} right in stage A, "
                   f"{len(zm)} of {len(z)} turned out mixed (hard but learnable); of those with {na} of {na}, "
                   f"{len(fm)} of {len(full)}.", ""]
+        L += report_code.estimate_lines(cfg, est)
+        L += report_science.estimate_lines(cfg, est)
 
     ss = sd / "selection_stats.json"
     if ss.exists():
@@ -177,25 +222,63 @@ def build(cfg: dict) -> str:
               "from stages A/B only (the selection was made for G = "
               f"{cfg['target']['group_size']}).", ""] + table_lines(st) + [""]
     comp = []
-    from .measure import all_stages
+    from .measure import all_stages, rates
 
     for stage in all_stages(cfg):
-        tp = stage_dir(cfg, stage) / "throughput.jsonl"
-        if tp.exists():
-            recs = [json.loads(line) for line in open(tp) if line.strip()]
-            secs = sum(r["total_s"] for r in recs)
-            ans = sum(r["answers"] for r in recs)
-            tok = sum(r["tokens"] for r in recs)
-            comp.append([stage, ans, f"{tok / 1e6:.1f}M", f"{secs / 3600:.1f}", f"{ans / max(secs, 1) * 3600:.0f}",
-                         f"{tok / max(sum(r['gen_s'] for r in recs), 1):.0f}", "yes" if any(r.get("fake") for r in recs) else ""])
+        r = rates(cfg, stage)
+        if r:
+            comp.append([stage, r["answers"], f"{r['tokens'] / 1e6:.1f}M", f"{r['gpu_hours']:.1f}",
+                         f"{r['answers_per_gpu_hour']:.0f}", f"{r['tokens_per_gpu_s']:.0f}", ", ".join(r["sites"]),
+                         "yes" if r["fake"] else ""])
     if comp:
-        L += ["## Compute", ""] + _table(["stage", "answers", "tokens", "node-hours", "answers/h/node",
-                                          "tokens/s", "fake"], comp) + [""]
+        e = cfg["engine"]
+        L += ["## Compute", "",
+              f"One task = one vLLM instance of {cfg['model_name']} on {e['gpus']} GPU(s) "
+              f"(TP {e['tensor_parallel_size']}, PP {e['pipeline_parallel_size']}). Rates are per GPU, so they "
+              "compare across sites and model sizes; on a site that bills whole nodes, multiply by GPUs per node.", ""]
+        L += _table(["stage", "answers", "tokens", "GPU-hours", "answers/GPU-h", "tokens/s/GPU", "sites", "fake"],
+                    comp) + [""]
+        if any(int(c[1]) < 5000 for c in comp):
+            L += ["Stages with few answers (smoke sets) understate throughput: vLLM start-up and each task's last, "
+                  "nearly empty batches weigh more. To size a campaign, use the `saved ... answers` rates in the "
+                  "middle of a task's log (logs/slurm/), or a larger stage.", ""]
     return "\n".join(L)
 
 
+def _has_math(cfg: dict) -> bool:
+    return any(s.get("verifier", "math") in ("math", "gsm8k") and s.get("enabled", True) for s in cfg.get("sources", []))
+
+
+def _has_science(cfg: dict) -> bool:
+    return any(s.get("verifier") in ("science", "mcqa") and s.get("enabled", True) for s in cfg.get("sources", []))
+
+
+def _science_miss_examples(cfg, uids, k):
+    """(source, reference, the answer's final value, why) of science answers the audit counted as near misses."""
+    pool = {r["extra_info"]["uid"]: r for r in read_parquet(pooldir(cfg) / "pool.parquet")}
+    want, out = set(uids), []
+    for stage in ("A", "B"):
+        for uid, rec in load_answers(cfg, stage).items():
+            if uid not in want or uid not in pool:
+                continue
+            for a in rec["answers"]:
+                d = a.get("science") or {}
+                if a["score"] < 1 and d.get("near_miss"):
+                    why = f"unit {d.get('unit')}, relative error {d.get('rel_err')}"
+                    out.append((pool[uid]["data_source"], pool[uid]["reward_model"]["ground_truth"], d.get("answer", ""), why))
+                    want.discard(uid)
+                    break
+            if len(out) >= k:
+                return out
+    return out
+
+
+def _has_code(cfg: dict) -> bool:
+    return any(s.get("verifier") == "code" and s.get("enabled", True) for s in cfg.get("sources", []))
+
+
 def _miss_examples(cfg, uids, k):
-    pool = {r["extra_info"]["uid"]: r for r in read_parquet(workdir(cfg) / "pool.parquet")}
+    pool = {r["extra_info"]["uid"]: r for r in read_parquet(pooldir(cfg) / "pool.parquet")}
     want = set(uids)
     out = []
     from .answers import possible_miss
@@ -218,5 +301,8 @@ def write(cfg: dict) -> None:
     text = build(cfg)
     path = seldir(cfg) / "report.md"
     path.write_text(text)
+    from .summary import write as write_summary
+
+    spath = write_summary(cfg)
     print(text)
-    print(f"\nwrote {path}")
+    print(f"\nwrote {path} and {spath.name} (for compare-models)")

@@ -3,7 +3,7 @@
     plan-c   CPU   a random sample of the measured pool (status ok), spread over sources like the pool, each
                    problem topped up to N answers (scaling.answers, e.g. 32) -> plan_C<N>.parquet. The 4 or 12
                    answers of stages A and B are reused; stage C<N> samples the rest.
-    measure  GPU   bash curate/submit_measure.sh <config> C<N>
+    measure  GPU   bin/curate submit-measure <config> C<N>
     scaling  CPU   from the N answers per problem: for each G in scaling.group_sizes (G <= N)
                      pass@G     share of problems solved at least once in G answers
                      all wrong / mixed / all right   shares of groups of G
@@ -25,7 +25,6 @@ compute curation saves at large G.
 """
 from __future__ import annotations
 
-import json
 import random
 from collections import defaultdict
 from math import comb
@@ -33,7 +32,7 @@ from math import comb
 from .common import read_parquet, write_json, write_parquet
 from .config import seldir, workdir
 from .estimate import load_answers, posterior
-from .measure import all_stages, stage_dir
+from .measure import all_stages
 
 
 def _answers_per_problem(cfg: dict) -> dict[str, list[dict]]:
@@ -51,7 +50,7 @@ def plan_c(cfg: dict, answers: int | None = None) -> list[dict]:
     wd = workdir(cfg)
     est_path = wd / "estimates.parquet"
     if not est_path.exists():
-        raise SystemExit(f"no {est_path}: run `python -m curate estimate <config>` first")
+        raise SystemExit(f"no {est_path}: run `bin/curate estimate <config>` first")
     stage = f"C{target}"
     plan_path = wd / f"plan_{stage}.parquet"
     # the sample is drawn once (the first top-up); a later, larger top-up reuses it
@@ -77,13 +76,12 @@ def plan_c(cfg: dict, answers: int | None = None) -> list[dict]:
     print(f"stage {stage}: {len(plan)} problems topped up to {target} answers: {need} answers to sample")
     for src in sorted({p["source"] for p in plan}):
         print(f"  {src:<12} {sum(p['source'] == src for p in plan):>5}")
-    tp = stage_dir(cfg, "A") / "throughput.jsonl"
-    if tp.exists():
-        recs = [json.loads(line) for line in open(tp) if line.strip()]
-        rate = sum(r["answers"] for r in recs) / max(sum(r["total_s"] for r in recs), 1e-9)
-        h = need / max(rate, 1e-9) / 3600
-        print(f"  at stage A's {rate * 3600:.0f} answers/h per node: ~{h:.1f} node-hours ({h / 3:.1f} h on 3 nodes)")
-    print(f"wrote {plan_path}; next: bash curate/submit_measure.sh {cfg['config_path']} {stage}")
+    from .estimate import gpu_hours_note
+
+    note = gpu_hours_note(cfg, need)
+    if note:
+        print(note)
+    print(f"wrote {plan_path}; next: bin/curate submit-measure {cfg['config_path']} {stage}")
     return plan
 
 
@@ -91,7 +89,7 @@ def group_shares(n: int, c: int, g: int) -> tuple[float, float, float]:
     """(all wrong, mixed, all right) for a group of g drawn without replacement from n answers, c right."""
     total = comb(n, g)
     wrong, right = comb(n - c, g) / total, comb(c, g) / total
-    return wrong, max(0.0, 1 - wrong - right), right
+    return wrong, 1 - wrong - right, right
 
 
 def scaling(cfg: dict, answers: int | None = None) -> dict:
@@ -100,7 +98,7 @@ def scaling(cfg: dict, answers: int | None = None) -> dict:
     wd = workdir(cfg)
     plan_path = wd / f"plan_C{target}.parquet"
     if not plan_path.exists():
-        raise SystemExit(f"no {plan_path}: run `python -m curate plan-c <config> --answers {target}` and measure it")
+        raise SystemExit(f"no {plan_path}: run `bin/curate plan-c <config> --answers {target}` and measure it")
     plan = read_parquet(plan_path)
     have = _answers_per_problem(cfg)
     sd = seldir(cfg)
@@ -206,7 +204,7 @@ def scaling(cfg: dict, answers: int | None = None) -> dict:
 
 def table_lines(out: dict) -> list[str]:
     """Markdown tables (shared by the printout and report.md)."""
-    f = lambda x: "-" if x is None else f"{100 * x:.0f}%"
+    f = lambda x: "-" if x is None else f"{abs(100 * x) if abs(x) < 0.005 else 100 * x:.0f}%"   # no "-0%"
     gs, n = out["group_sizes"], out["answers"]
     incomplete = f"; {out['missing']} still incomplete" if out["missing"] else ""
     L = [f"Sample: {out['complete']} problems of the measured pool (spread over sources like the pool), {n} answers "

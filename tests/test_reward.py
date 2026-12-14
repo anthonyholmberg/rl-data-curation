@@ -1,8 +1,8 @@
-"""Checks for grpo/reward.py, the reward the curation measures with: math, GSM8K and code cases found
-when reviewing real answers scored wrongly.
+"""Checks for grpo/reward.py, the reward the curation measures with: math, GSM8K, science, multiple-choice and
+code cases found when reviewing real answers scored wrongly (science: WebInstruct-verified references).
 
 Run inside the image from the repo root (CPU only, ~30 s):
-    cluster/in_container.sh python tests/test_reward.py
+    bin/curate run python3 tests/test_reward.py
 Add a case here whenever a review finds an answer scored wrongly.
 """
 import importlib.util
@@ -38,6 +38,68 @@ GSM8K = [  # (answer, reference, expected score)
     ("total \\$106,000.\n\n#### \n\\$106,000", "106000", 1), ("about 15.5 pounds, so 62.\nThe answer is: 62", "62", 1),
     ("#### 12 apples and 3 pears", "12", 0), ("The answer is: 23/3", "3", 0), ("so \\boxed{.06} dollars", "6", 0),
 ]
+SCIENCE = [  # (answer, reference, expected score), default settings (2%, rounding allowance, units converted)
+    ("So \\boxed{3.2 \\text{ m/s}}.", "3.2 m/s", 1), ("\\boxed{320 \\text{ cm/s}}", "3.2 m/s", 1),
+    ("\\boxed{3.2}", "3.2 m/s", 1), ("\\boxed{4.0 m/s}", "3.2 m/s", 0), ("\\boxed{3.2 \\text{ s}}", "3.2 m/s", 0),
+    ("\\boxed{3.24 N}", "3.2N", 1), ("\\boxed{3.27 N}", "3.2N", 0), ("\\boxed{3.25 N}", "3.2N", 1), ("\\boxed{3.3 N}", "3.2N", 0),
+    ("\\boxed{0.084 \\text{ M}}", "8.4 x 10-2 M", 1), ("\\boxed{84 \\text{ mM}}", "8.4 x 10-2 M", 1),
+    ("\\boxed{8.4 \\times 10^{-2}\\,\\mathrm{mol/L}}", "8.4 x 10-2 M", 1), ("\\boxed{8.4 \\times 10^{-3} M}", "8.4 x 10-2 M", 0),
+    ("\\boxed{2.68 \\times 10^{23}}", "2.679 x 10²³", 1), ("\\boxed{2.68 \\times 10^{22}}", "2.679 x 10²³", 0),
+    ("\\boxed{321.15 \\text{ K}}", "48 degrees Celcius", 1), ("\\boxed{48^\\circ \\text{C}}", "48 degrees Celcius", 1),
+    ("\\boxed{48 ^{\\circ}C}", "48 degrees Celcius", 1), ("\\boxed{5.62 \\mu C}", "5.62 μC", 1),
+    ("\\boxed{5.62 \\times 10^{-6} \\text{ C}}", "5.62 μC", 1), ("\\boxed{5.62 C}", "5.62 μC", 0),
+    ("\\boxed{0.0182\\ \\text{M}^{-1}\\text{s}^{-1}}", "1.82e-2 (M.s)^-1", 1),
+    ("\\boxed{1.82 \\times 10^{-2} \\, M^{-1} s^{-1}}", "1.82e-2 (M.s)^-1", 1),
+    ("\\boxed{13.3 \\text{ kJ}}", "9824.00 ft-lb", 1), ("\\boxed{24.1 \\text{ km/h}}", "54 miles/hr", 0),
+    ("\\boxed{86.9 \\text{ km/h}}", "54 miles/hr", 1), ("\\boxed{1.25 \\text{ m/s}}", "4.5 km/hr", 1),
+    ("\\boxed{\\frac{566}{18} \\text{ m/s}}", "566/18 m/s", 1), ("\\boxed{31.4 m/s}", "566/18 m/s", 1),
+    ("\\boxed{2.98 \\times 10^{20} \\text{ molecules}}", "2.98e+20 molecules", 1),
+    ("\\boxed{2.98 \\times 10^{20}}", "2.98e+20 molecules", 1),
+    ("\\boxed{1.7 \\times 10^{26} \\text{ molecules}}", "1.70 * 10^26 water molecules", 1),
+    ("\\boxed{0.45}", "45%", 1), ("\\boxed{45\\%}", "45%", 1), ("\\boxed{45}", "45%", 1),
+    ("\\boxed{0.45}", "0.45", 1), ("\\boxed{45\\%}", "0.45", 1),
+    ("\\boxed{3.2 \\text{ m/s}} and later \\boxed{5 m/s}", "3.2 m/s", 0),
+    ("\\boxed{3.2 m/s} ... so \\boxed{3.2\\,\\mathrm{m/s}}", "3.2 m/s", 1),
+    ("The final answer is 3.2 m/s.", "3.2 m/s", 1), ("<think>\\boxed{3.2 m/s}</think> \\boxed{4 m/s}", "3.2 m/s", 0),
+    ("\\boxed{v = 3.2 \\text{ m/s}}", "3.2 m/s", 1), ("\\boxed{\\approx 3.2 \\text{ m/s}}", "3.2 m/s", 1),
+    ("\\boxed{1.4 \\times 10^{-20}}", "1.4e-20 J", 1), ("\\boxed{1.37 \\times 10^{-19}}", "1.4e-20 J", 0),
+    ("\\boxed{0.866 m}", "\\frac{\\sqrt{3}}{2} m", 1), ("\\boxed{\\frac{\\sqrt{3}}{2}\\text{ m}}", "0.866 m", 1),
+    ("\\boxed{7.58 \\times 10^{-5} F}", "1/(42*pi)*10^(-2) F", 1), ("\\boxed{75.8 \\mu F}", "1/(42*pi)*10^(-2) F", 1),
+    ("\\boxed{30^\\circ}", "30°", 1), ("\\boxed{0.5236 \\text{ rad}}", "30°", 1), ("\\boxed{30}", "30°", 1),
+    ("\\boxed{8.31 J mol^{-1} K^{-1}}", "8.314 J/(mol K)", 1), ("\\boxed{8.314 J/K}", "8.314 J/(mol K)", 0),
+    ("\\boxed{298 K}", "25 °C", 1), ("\\boxed{25}", "25 °C", 1), ("\\boxed{-465 \\text{ J}}", "-465 J", 1),
+    ("\\boxed{465 \\text{ J}}", "-465 J", 0), ("\\boxed{0.465 kJ}", "-465 J", 0), ("\\boxed{-0.465 kJ}", "-465 J", 1),
+    ("I am not sure.", "3.2 m/s", 0), ("\\boxed{}", "3.2 m/s", 0), ("\\boxed{3.2 \\text{ meters per second}}", "3.2 m/s", 1),
+    ("\\boxed{7.1}", "7.1", 1), ("\\boxed{pH = 7.1}", "7.1", 1), ("\\boxed{2.42 eV}", "2.42", 1),
+    ("\\boxed{1.5 \\times 10^{5}\\ \\text{Pa}}", "150 kPa", 1), ("\\boxed{1.48 atm}", "150 kPa", 1),
+    ("\\boxed{3 \\times 10^{8} \\, \\mathrm{m \\, s^{-1}}}", "3.00 \\times 10^{8}\\,\\text{m/s}", 1),
+    ("\\boxed{5 \\text{ N} \\cdot \\text{m}}", "5 Nm", 1), ("\\boxed{5 \\text{ J}}", "5 Nm", 1),
+    ("\\boxed{-7i - j}", "-7i -j", 1),   # expression: math-verify
+    ("\\boxed{3.00 \\times 10^{8}\\ \\mathrm{m\\,s^{-1}}}", "3e8 m/s", 1),          # braces inside \\mathrm{}
+    ("\\boxed{1.0 \\times 10^{-7}\\,\\text{mol dm}^{-3}}", "1e-7 M", 1), ("\\boxed{-273.15^\\circ\\text{C}}", "0 K", 1),
+    ("\\boxed{0.50 \\ \\text{atm}}", "380 mmHg", 1), ("\\boxed{0.52}", "30°", 1),            # radians for degrees
+    ("\\boxed{2 \\, \\text{h} \\, 30 \\, \\text{min}}", "2.5 h", 0),                         # two values: not read
+    # unboxed final answers the model marked (smoke_science, Dec 2026)
+    ("**Final Answer:**  \nIt takes Carl **25 seconds** to walk 100 meters at a speed of 4 meters per second.", "25s", 1),
+    ("4. **Conclusion**: three carbon atoms per molecule.\n\n#### 3", "3", 1),
+    ("**Final Answer:**\n\nThe Moon takes approximately **27.3 Earth days** (or about 27 days and 7 hours).", "27 days", 1),
+    ("Therefore, the car's average speed is 60 kilometers per hour.", "60 km/h", 0),          # not marked
+    ("**Final Answer:** Using **4 m/s** for 100 m, the time is **25 s**.", "25 s", 0),        # two values
+    ("\\boxed{1175\\pi \\text{ inches per minute}}", "1229.6 in/min", 0),                      # 1175π, not 1175
+    ("\\boxed{391.4\\pi \\text{ in/min}}", "1229.6 in/min", 1),
+]
+SCIENCE_SETTINGS = [  # (answer, reference, verifier_kwargs, expected score)
+    ("\\boxed{3.3 N}", "3.2N", {"rel_tol": 0.05}, 1), ("\\boxed{3.25 N}", "3.2N", {"round_tol": False, "rel_tol": 0.01}, 0),
+    ("\\boxed{3.25 N}", "3.2N", {"rel_tol": 0.01}, 1),                    # rounds to 3.2
+    ("\\boxed{3.2}", "3.2 m/s", {"units": "strict"}, 0), ("\\boxed{3.2 s}", "3.2 m/s", {"units": "ignore"}, 1),
+]
+MC_REGEX = r"\\boxed\{\s*(?:\\(?:text|textbf|mathrm|mathbf)\{\s*)?\(?\s*([A-Ja-j])\b"   # curate/config.py MC_REGEX
+MCQA = [  # (answer, reference letter, expected score)
+    ("\\boxed{C}", "C", 1), ("The answer is ($\\boxed{C}$).", "C", 1), ("\\boxed{(c)}", "C", 1),
+    ("\\boxed{\\text{C}}", "C", 1), ("\\boxed{C. 12 cm}", "C", 1), ("\\boxed{B}", "C", 0), ("The answer is C.", "C", 0),
+    ("\\boxed{A} at first, but finally \\boxed{C}", "C", 1), ("\\boxed{Both}", "B", 0),
+    ("<think>\\boxed{C}</think> \\boxed{D}", "C", 0),
+]
 TESTS = json.dumps({"inputs": ["1\nAAAA\n", "1\nNA\n", "1\nNNA\n"], "outputs": ["AAAA\n", "AN\n", "ANN\n"]})
 CODE = [  # (answer, expected all-or-nothing, expected partial credit)
     ("```python\ninput()\nprint(''.join(sorted(input())))\n```", 1, 1),
@@ -60,6 +122,19 @@ def main():
         got = rw.compute_score("gsm8k", answer, ref, {"verifier": "gsm8k"})
         bad += got != want
         print("OK " if got == want else "BAD", f"gsm8k {got:.0f} (want {want})  ref {ref!r}  answer {answer!r}")
+    for answer, ref, want in SCIENCE:
+        got = rw.compute_score("t", answer, ref, {"verifier": "science"})
+        bad += got != want
+        print("OK " if got == want else "BAD", f"sci   {got:.0f} (want {want})  ref {ref!r}  answer {answer!r}")
+    for answer, ref, kw, want in SCIENCE_SETTINGS:
+        got = rw.compute_score("t", answer, ref, {"verifier": "science", "verifier_kwargs": json.dumps(kw)})
+        bad += got != want
+        print("OK " if got == want else "BAD", f"sci   {got:.0f} (want {want})  {kw}  ref {ref!r}  answer {answer!r}")
+    for answer, ref, want in MCQA:
+        extra = {"verifier": "mcqa", "verifier_kwargs": json.dumps({"output_regex": MC_REGEX, "options": 4})}
+        got = rw.compute_score("t", answer, ref, extra)
+        bad += got != want
+        print("OK " if got == want else "BAD", f"mcqa  {got:.0f} (want {want})  ref {ref!r}  answer {answer!r}")
     for answer, want, want_partial in CODE:
         got = rw.compute_score("t", answer, TESTS, {"verifier": "code"})
         got_p = rw.compute_score("t", answer, TESTS, {"verifier": "code"}, code_partial_credit=True)

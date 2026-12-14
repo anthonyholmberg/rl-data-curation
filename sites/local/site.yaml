@@ -1,0 +1,14 @@
+# This machine, no scheduler: GPU stages run one task after the other in the foreground. For laptops, a single
+# workstation, the tests (with --fake measurement: no GPU needed) and trying the pipeline out.
+description: this machine, no scheduler (tests, workstations)
+scheduler: none
+gpus_per_node: 1
+cpus_per_node: 8
+paths:
+  models: $HOME/models
+measure:
+  max_tasks: 1
+  time: "06:00:00"
+  score_workers: 4
+vllm:
+  gpu_memory_utilization: 0.85

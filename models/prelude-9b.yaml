@@ -1,0 +1,10 @@
+# OpenEuroLLM Prelude 9B after SFT on Propella-Excellent (v0.2), Qwen3 architecture. The math_v1 model.
+description: Prelude 9B SFT (Propella-Excellent v0.2)
+hf_id: openeurollm/Prelude-SFT-Propella-Excellent-v0.2
+revision: null          # pin the commit you measure (`bin/curate fetch` prints it): a pass rate belongs to one checkpoint
+path: "{models}/Prelude-SFT-Propella-Excellent-v0.2"   # {models}: the site's paths.models
+params_b: 9
+vllm:
+  tensor_parallel_size: 1
+  pipeline_parallel_size: 1
+  dtype: auto

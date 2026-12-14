@@ -1,0 +1,77 @@
+# First full code campaign for Prelude 9B, set from the smoke_code results (Dec 2026, docs/code.md): every test
+# scores (score_with: all; the 15-longest cap would make ~1.5% of problems look mixed through wrong programs),
+# stdio and function problems together and the selection picks by measured signal (function problems give more
+# per problem, stdio carries over to other languages), sampling as the GRPO runs (temperature = top_p = 1).
+# Measured once, selected for groups of 8 here and of 16 in code_v1_g16.yaml (CPU only).
+#
+#   bin/curate fetch $C && bin/curate pool $C && bin/curate doctor $C --gpu && bin/curate submit $C
+#   bin/curate estimate $C && bin/curate select $C && bin/curate report $C
+# Python only. More languages: a LANGUAGES entry in grpo/code_runner.py, instructions in `code.instructions`
+# (one campaign per language, or a source's prompt.instruction), and `code.language` (docs/code.md).
+name: code_v1
+model: prelude-9b
+# 4096 cut off 1-3% of smoke_code's answers; the real runs train with a longer context, and an answer the trainer
+# would let finish shouldn't count as wrong here. Prelude's SFT used 32k sequences. Costs ~10% more tokens.
+sampling: {temperature: 1.0, top_p: 1.0, max_tokens: 8192}
+target: {group_size: 8}
+problems: {max_chars: 6000}
+prompt: {max_prompt_tokens: 2048}
+code:
+  cap: 15
+  score_with: all                 # smoke_code: the cap adds false mixed problems, all tests cost little
+  max_tests: 50
+  time_limit: 6.0
+  time_factor: 3.0
+sources:
+  - {name: taco, path: agentica-org/DeepCoder-Preview-Dataset, config: taco, split: train, problem: problem,
+     answer_from: tests, verifier: code, tests: {field: tests}, max_problems: 7000}
+  - {name: primeintellect, path: agentica-org/DeepCoder-Preview-Dataset, config: primeintellect, split: train,
+     problem: problem, answer_from: tests, verifier: code, tests: {field: tests}, max_problems: 16000}
+  - name: leetcode
+    path: newfacade/LeetCodeDataset
+    split: train
+    problem: problem_description
+    answer_from: tests
+    verifier: code
+    tests: {format: assert, field: test, entry_point_field: entry_point, prelude_field: prompt}
+    starter: starter_code
+    gold: completion
+    meta: [difficulty, task_id]
+    difficulty: {field: difficulty, kind: level, map: {Easy: 1, Medium: 2, Hard: 3}}
+    max_problems: 2700
+  # INTELLECT-3's RL code set: tests inside a JSON `info` column, with a measured pass rate of a 4B model (as
+  # difficulty). Much of it overlaps the PrimeIntellect subset above; dedup keeps the first copy. Check its
+  # license before enabling.
+  - name: intellect3
+    enabled: false
+    path: PrimeIntellect/INTELLECT-3-RL
+    config: code
+    split: train
+    problem: question
+    answer_from: tests
+    verifier: code
+    tests: {field: info.tests}
+    difficulty: {field: avg@8_qwen3_4b_instruct_2507, kind: solve_rate}
+    max_problems: 8600
+  # Not supported yet, kept for the next iteration:
+  # - open-r1/codeforces (config verifiable): many problems need their own checker program (several right
+  #   outputs), and interactive ones need a judge. Rows without a checker would work today with
+  #   `checker: <field>` to drop the others.
+  # - Code-Contests-Plus (cc-by-4.0): checkers, plus correct and incorrect submissions for the audit; ~1 TB.
+  # - KodCode: left out, CC BY-NC.
+decontaminate:
+  statement_only: true
+  evalsets:
+    - {name: humaneval, path: openai/openai_humaneval, split: test, fields: [prompt]}
+    - {name: mbpp, path: google-research-datasets/mbpp, config: full, split: test, fields: [text]}
+    - {name: leetcode_test, path: newfacade/LeetCodeDataset, split: test, fields: [problem_description]}
+    - {name: lcb_v5, path: agentica-org/DeepCoder-Preview-Dataset, config: lcbv5, split: test, fields: [problem]}
+    - {name: codeforces, path: agentica-org/DeepCoder-Preview-Dataset, config: codeforces, split: test,
+       fields: [problem]}
+stage_a: {n: 4}
+stage_b: {n: 8, band: [0.05, 0.9], min_band_prob: 0.25, skip_all_right: true}
+# smoke_code: ~49% of the pool eligible at G = 8 (~6,000 of ~12,800 here). Selection is CPU only: change and rerun.
+select: {target_size: 5000, heldout_size: 256, max_source_share: 0.5}
+measure: {shard_problems: 500, chunk_problems: 100}
+# optional group-size check (GPU): bin/curate plan-c $C --answers 32, submit-measure C32, scaling
+scaling: {sample_size: 300, answers: 32, group_sizes: [1, 2, 4, 8, 16, 32]}

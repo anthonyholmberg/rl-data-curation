@@ -20,7 +20,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .common import read_parquet, row, uid_of, write_parquet
+from .common import conform, instruction_for, read_parquet, row, uid_of, write_parquet
 from .config import REPO, seldir, source_cache
 from .sources import load_source
 
@@ -34,24 +34,35 @@ def write_test_sets(cfg: dict, out: str | None = None, per_set: int | None = Non
         out_dir = REPO / out_dir
     held = wd / "heldout.parquet"
     if not held.exists():
-        raise SystemExit(f"no {held}: run `python -m curate select {cfg['config_path']}` first")
+        raise SystemExit(f"no {held}: run `bin/curate select {cfg['config_path']}` first")
     per = int(per_set or cfg["test_sets"]["per_set"])
     paths = []
     for name in ("heldout", "heldout_pool"):
         src = wd / f"{name}.parquet"
         if not src.exists():
             continue
-        rows = read_parquet(src)[:per]
+        rows = [conform(r) for r in read_parquet(src)[:per]]   # older pools: same schema as the rest
         for r in rows:
             r["data_source"] = name
         paths.append(out_dir / f"{name}.parquet")
         write_parquet(rows, paths[-1])
     for spec in cfg["test_sets"]["sets"]:
         spec = dict(spec, load_cap=0)
+        if spec.get("verifier") in ("science", "mcqa"):   # science sets: the campaign's reward settings and prompts
+            from .science import kinds_allowed, settings
+
+            spec["_science"] = settings(cfg["science"], spec)
         cands, _ = load_source(spec, cfg["seed"], source_cache(cfg))
+        if spec.get("verifier") == "science":
+            from .science import answer_kind
+
+            allowed = kinds_allowed(spec["_science"], spec)
+            cands = [c for c in cands if answer_kind(c["answer"]) in allowed]
         cands = random.Random(f"{cfg['seed']}-{spec['name']}").sample(cands, min(per, len(cands)))
         vrows = [row(cfg, data_source=spec["name"], problem=c["problem"], answer=c["answer"], verifier=c["verifier"],
-                     split="validation", index=i, uid=uid_of(spec["name"], c["problem"]), meta={})
+                     split="validation", index=i, uid=uid_of(spec["name"], c["problem"]), meta={},
+                     instruction=instruction_for(cfg, spec["name"], c["verifier"]) if c["verifier"] in ("science", "mcqa") else None,
+                     verifier_kwargs=c.get("_kwargs"))
                  for i, c in enumerate(cands)]
         p = out_dir / f"{spec['name']}.parquet"
         write_parquet(vrows, p)

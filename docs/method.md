@@ -95,9 +95,10 @@ with. `prompt` and `sampling` in the config must be the training run's. Answers 
 as they do in training. If the training run uses another prompt, temperature, cap, reward or model checkpoint,
 measure again.
 
-## Shared nodes
+## Shared clusters
 
-Measurement runs as a Slurm array of one-node tasks, at most `measure.max_nodes` at once. Each task gives all its
+Measurement runs as an array of tasks, one vLLM instance each (the model profile's tensor x pipeline parallelism
+in GPUs, on one node), at most the site's `measure.max_tasks` at once. Each task gives all its
 problems to vLLM's engine, which refills the batch as answers finish, and saves finished problems every
 `measure.flush_seconds`. Tasks skip problems already measured, so a time limit, `scancel` or a node taken back
 costs a few minutes of work. Sampling seeds are per problem, so results don't depend on how the work was split.

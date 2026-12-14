@@ -1,7 +1,8 @@
 # math_v1: math for Prelude-SFT-Propella-Excellent-v0.2 (Dec 2026)
 
 The first campaign: math training data for an OpenEuroLLM GRPO run, measured on three Dell GB10s.
-Configs: `curate/configs/smoke.yaml`, `curate/configs/math_v1.yaml`, `curate/configs/math_v1_g16.yaml`.
+Configs: `curate/configs/smoke.yaml` (now `smoke_math.yaml`), `curate/configs/math_v1.yaml`, `curate/configs/math_v1_g16.yaml`.
+Measured with the first version of this repo (one model, GB10 only); its folders map to `data/curation/<name>/prelude-9b/` now (`bin/curate migrate`).
 
 **In short:** the pipeline's predictions held up in training (85% mixed groups predicted for the selection,
 84% seen; 57% vs 58% for a random sample). In a 60-step comparison, the curated run improved on all three test sets
