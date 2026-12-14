@@ -4,8 +4,11 @@
 # per problem, stdio carries over to other languages), sampling as the GRPO runs (temperature = top_p = 1).
 # Measured once, selected for groups of 8 here and of 16 in code_v1_g16.yaml (CPU only).
 #
-#   bin/curate fetch $C && bin/curate pool $C && bin/curate doctor $C --gpu && bin/curate submit $C
-#   bin/curate estimate $C && bin/curate select $C && bin/curate report $C
+#   C=curate/configs/code_v1.yaml
+#   bin/curate fetch $C && bin/curate doctor $C --gpu
+#   nohup bin/run-campaign $C --variant curate/configs/code_v1_g16.yaml --c-stage 32 --tries 4 \
+#       < /dev/null > logs/run-code_v1.log 2>&1 &
+# (pool, stage A, plan-b, stage B, selections for G = 8 and 16, group-size check, unattended; ~13-16 h on 3 GB10s)
 # Python only. More languages: a LANGUAGES entry in grpo/code_runner.py, instructions in `code.instructions`
 # (one campaign per language, or a source's prompt.instruction), and `code.language` (docs/code.md).
 name: code_v1

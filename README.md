@@ -103,6 +103,9 @@ bin/curate report $C                  # data/curation/smoke_math/prelude-9b/repo
 Read `report.md`: the funnel (what each filter removed), pass rates per source, the reward audit, the selection,
 and under "Compute" the answers per GPU-hour.
 
+For long campaigns, `bin/run-campaign` runs every step unattended (pool, A, plan-b, B, selections), e.g.
+overnight under nohup; see its header.
+
 The code smoke set is the same commands with `C=curate/configs/smoke_code.yaml`; its report adds the code sections
 (tests and references, stdio vs function problems, the 15 longest tests vs all tests, how wrong answers failed).
 The science smoke set (`C=curate/configs/smoke_science.yaml`) adds the science sections: answer kinds, the

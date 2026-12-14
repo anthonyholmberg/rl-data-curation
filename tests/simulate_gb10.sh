@@ -91,6 +91,8 @@ printf '#!/bin/bash\n[ "$1 $2" = "show hostnames" ] && echo "$3"\n' > "$STUBS/sc
 printf '#!/bin/bash\necho "2: eth0    inet 10.0.0.11/24 brd 10.0.0.255 scope global eth0"\n' > "$STUBS/ip"
 printf '#!/bin/bash\necho "              total        used        free      shared  buff/cache   available"\necho "Mem:            119          20          80           1          19          97"\n' > "$STUBS/free"
 printf '#!/bin/bash\nexit 0\n' > "$STUBS/ss"
+# squeue stand-in: the sbatch stand-in runs jobs to the end before returning, so nothing is ever queued
+printf '#!/bin/bash\necho "squeue $*" >> "%s"\nexit 0\n' "$CALLS" > "$STUBS/squeue"
 chmod +x "$STUBS"/*
 export PATH=$STUBS:$PATH HOME=$SIM/.home && mkdir -p "$HOME"
 
@@ -112,6 +114,11 @@ cfg = {"name": "sim", "model": "/shared/sim-model", "source_cache": str(d / "cac
        "stage_b": {"n": 8, "min_band_prob": 0.25}, "select": {"target_size": 40, "heldout_size": 10, "max_source_share": 0.8},
        "measure": {"shard_problems": 80}}
 (sim / "curate/configs/sim.yaml").write_text(yaml.safe_dump(cfg))
+# for bin/run-campaign: a second campaign, untouched by the steps below, and its G = 16 variant
+(sim / "curate/configs/sim2.yaml").write_text(yaml.safe_dump(dict(cfg, name="sim2", scaling={"sample_size": 30})))
+(sim / "curate/configs/sim2_g16.yaml").write_text(yaml.safe_dump(
+    {"base": "sim2.yaml", "target": {"group_size": 16},
+     "select": {"variant": "g16", "band": [0.03, 0.95], "target_size": 40, "heldout_size": 10}}))
 EOF
 
 C=curate/configs/sim.yaml
@@ -127,9 +134,24 @@ step select $C
 step report $C
 step doctor
 
+echo "--- bin/run-campaign (an unattended run: A, plan-b, B, selections, group-size check), then again"
+RC=curate/configs/sim2.yaml
+bin/run-campaign $RC --variant curate/configs/sim2_g16.yaml --c-stage 16 --poll 1 -- --fake < /dev/null > .run1.out 2>&1
+rc1=$?
+tail -n 4 .run1.out
+bin/run-campaign $RC --variant curate/configs/sim2_g16.yaml --c-stage 16 --poll 1 -- --fake < /dev/null > .run2.out 2>&1
+rc2=$?
+
 R=logs/slurm/measure-sim-sim-model-A
 echo "--- checks"
 chk() { if eval "$2"; then echo "OK   $1"; else echo "FAIL $1"; fail=1; fi; }
+chk "run-campaign: stage A, plan-b, stage B, both selections, group-size check, done" \
+    "[ $rc1 = 0 ] && grep -q 'stage B: complete' .run1.out && grep -q 'stage C16: complete' .run1.out && grep -q 'done: ' .run1.out \
+     && [ -f data/curation/sim2/sim-model/report.md ] && [ -f data/curation/sim2/sim-model/selections/g16/report.md ] \
+     && [ -f data/curation/sim2/sim-model/scaling_C16.json ]"
+chk "run-campaign waited on the stage's own Slurm jobs" "grep -q 'squeue -h -u' .stub_calls.log"
+chk "run-campaign again: finished stages skipped, nothing submitted" \
+    "[ $rc2 = 0 ] && [ \$(grep -c 'submitting' .run2.out) = 0 ] && grep -q 'stage A: complete' .run2.out"
 chk "submit.sh written" "[ -f $R/submit.sh ]"
 chk "sbatch asked for one GB10 per task, whole nodes, partition batch, 3 at a time" \
     "grep -q -- '--gres=gpu:1 --exclusive --partition=batch --array=0-2%3' .stub_calls.log"

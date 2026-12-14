@@ -1,0 +1,111 @@
+#!/bin/bash
+# Run a campaign's stages one after the other, unattended (an overnight run): the pool if it isn't built yet,
+# stage A, plan-b, stage B, then
+# estimate, select and report, for the campaign and for each --variant config (e.g. its *_g16.yaml). Optionally a
+# group-size check afterwards (--c-stage 32: plan-c, stage C32, scaling). A stage whose tasks end before every
+# problem is measured (the job's time limit, a failed node) is submitted again, up to --tries times; each
+# submission measures only what is missing. Run it again after a stop: finished steps are skipped.
+#
+# Under nohup (or tmux), from the repo folder:
+#   nohup bin/run-campaign curate/configs/code_v1.yaml --variant curate/configs/code_v1_g16.yaml \
+#       -- --time 12:00:00 < /dev/null > logs/run-code_v1.log 2>&1 &
+#   tail -f logs/run-code_v1.log
+# Everything after `--` goes to `bin/curate submit-measure` (e.g. --time, --max-tasks, --model, --fake).
+set -uo pipefail
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+cd "$REPO" || exit 1
+
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+[ $# -ge 1 ] || usage 1
+case "$1" in -h|--help) usage 0 ;; esac
+C=$1; shift
+variants=() cstage="" tries=3 poll=300 extra=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --variant) variants+=("$2"); shift 2 ;;
+    --c-stage) cstage=$2; shift 2 ;;
+    --tries) tries=$2; shift 2 ;;
+    --poll) poll=$2; shift 2 ;;
+    --) shift; extra=("$@"); break ;;
+    -h|--help) usage 0 ;;
+    *) echo "run-campaign: unknown option $1" >&2; usage 1 ;;
+  esac
+done
+
+log() { echo "$(date '+%F %T %z') $*"; }
+die() { log "STOPPED: $*"; exit 1; }
+cur() { bin/curate "$@" < /dev/null; }
+
+# the run's label (<campaign>-<model>): Slurm job names are measure-<label>-<stage>
+model=()
+for ((i = 0; i < ${#extra[@]}; i++)); do [ "${extra[i]}" = --model ] && model=(--model "${extra[i+1]}"); done
+paths=$(cur run python3 -m curate paths "$C" "${model[@]+"${model[@]}"}" | tail -n 1)
+label=$(awk '{print $4}' <<<"$paths")
+[ -n "$label" ] || die "can't read the campaign's label from \`python -m curate paths $C\`: $paths"
+log "campaign $C ($label); variants: ${variants[*]:-none}; tries per stage: $tries"
+
+step() {       # a CPU step; its output goes to the log only if it fails
+  local out
+  out=$(cur "$@" 2>&1) || { echo "$out" | tail -n 30; die "bin/curate $* failed"; }
+}
+
+status() { cur status "$C" 2>/dev/null; }   # captured whole: `| grep -q` would fail the pipe (pipefail, SIGPIPE)
+
+complete() {   # every problem of the stage measured
+  local out
+  out=$(status)
+  grep -q "^stage $1: .*, 0 answers left$" <<<"$out"
+}
+
+wait_jobs() {  # until no job of this stage is queued or running
+  command -v squeue >/dev/null || return 0
+  while squeue -h -u "$USER" -o %j 2>/dev/null | grep -qx "measure-$label-$1"; do sleep "$poll"; done
+}
+
+run_stage() {
+  local stage=$1 try
+  for try in $(seq 1 "$tries"); do
+    if complete "$stage"; then log "stage $stage: complete"; return 0; fi
+    log "stage $stage: submitting (try $try of $tries)"
+    cur submit-measure "$C" "$stage" "${extra[@]+"${extra[@]}"}" || die "submit-measure $stage failed (output above)"
+    sleep 30
+    wait_jobs "$stage"
+    status | grep "^stage $stage:" || true
+  done
+  complete "$stage" || die "stage $stage still incomplete after $tries tries: see logs/slurm/measure-$label-$stage/"
+  log "stage $stage: complete"
+}
+
+select_all() {
+  local cfg
+  for cfg in "$C" "${variants[@]+"${variants[@]}"}"; do
+    log "estimate, select, report: $cfg"
+    step estimate "$cfg"
+    step select "$cfg"
+    step report "$cfg"
+  done
+}
+
+st=$(status)
+if ! grep -q "^stage A: .* problems measured" <<<"$st"; then
+  log "pool (CPU: sources, filters, dedup, decontamination, reference audit)"
+  step pool "$C"
+fi
+run_stage A
+st=$(status)
+if ! grep -q "^stage B: .* problems measured" <<<"$st"; then   # no plan yet (rerun: keep the one being measured)
+  log "plan-b"
+  step plan-b "$C"
+  status | grep "^stage B:" || true
+fi
+run_stage B
+select_all
+if [ -n "$cstage" ]; then
+  log "group-size check: top-up to $cstage answers"
+  st=$(status)
+  grep -q "^stage C$cstage: .* problems measured" <<<"$st" || step plan-c "$C" --answers "$cstage"
+  run_stage "C$cstage"
+  step scaling "$C" --answers "$cstage"
+  select_all   # the reports pick up the group-size section
+fi
+log "done: $(awk '{print $1}' <<<"$paths")/report.md"
