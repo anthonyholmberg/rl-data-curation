@@ -101,7 +101,9 @@ def stage_items(cfg: dict, stage: str) -> list[dict]:
         if not plan.exists():
             how = "plan-b <config>` after stage A" if stage == "B" else f"plan-c <config> --answers {stage[1:]}`"
             raise SystemExit(f"no {plan}: run `bin/curate {how}")
-        items = [{"uid": p["uid"], "row": pool[p["uid"]], "n": int(p["n"])} for p in read_parquet(plan) if int(p["n"]) > 0]
+        # a problem the pool no longer has (rebuilt since the plan, e.g. with better dedup) is skipped
+        items = [{"uid": p["uid"], "row": pool[p["uid"]], "n": int(p["n"])} for p in read_parquet(plan)
+                 if int(p["n"]) > 0 and p["uid"] in pool]
     else:
         raise SystemExit(f"unknown stage {stage!r} (A, B, or C<answers> such as C32)")
     return sorted(items, key=lambda x: x["uid"])
