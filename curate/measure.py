@@ -638,13 +638,18 @@ def compact(cfg: dict, stage: str) -> None:
     print(f"stage {stage}: merged {len(files)} files into {out.name} ({len(records)} problems)")
 
 
-def stage_shards(cfg: dict, stage: str) -> tuple[int, int]:
-    """(tasks to submit, problems still to measure) for a stage."""
+def stage_shards(cfg: dict, stage: str, max_tasks: int = 1) -> tuple[int, int]:
+    """(tasks to submit, problems still to measure) for a stage: at most measure.shard_problems problems per task,
+    and a small stage (a group-size check, a stage's remainder) still spread over the max_tasks tasks that run at
+    once, as long as each gets at least measure.min_shard_problems."""
     items = stage_items(cfg, stage)
     done = done_uids(cfg, stage)
     left = sum(1 for x in items if x["uid"] not in done)
-    shards = max(1, -(-left // int(cfg["measure"]["shard_problems"]))) if left else 0
-    return shards, left
+    if not left:
+        return 0, 0
+    shards = -(-left // int(cfg["measure"]["shard_problems"]))
+    spread = min(int(max_tasks), left // max(1, int(cfg["measure"].get("min_shard_problems", 50))))
+    return max(1, shards, spread), left
 
 
 def rescore(cfg: dict, stage: str) -> None:

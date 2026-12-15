@@ -114,7 +114,8 @@ def submit_measure(cfg: dict, stage: str, max_tasks: int | None = None, time_lim
                    fake: bool = False) -> Path | None:
     from .measure import stage_shards
 
-    shards, left = stage_shards(cfg, stage)
+    site_tasks = int(max_tasks or cfg["site"]["measure"]["max_tasks"])
+    shards, left = stage_shards(cfg, stage, site_tasks)
     if not shards:
         print(f"stage {stage}: nothing left to measure")
         return None

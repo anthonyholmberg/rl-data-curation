@@ -187,6 +187,7 @@ DEFAULTS = {
         # limit, tasks at once, scoring threads) belong to the site (sites/<site>/site.yaml) and the model profile.
         "chunk_problems": 256,       # mode chunks only: problems per LLM.chat call
         "shard_problems": 2000,      # problems per array task (~1-2 h for 4 answers of math on a GB10)
+        "min_shard_problems": 50,    # a smaller stage is still split over the site's concurrent tasks, down to this
         "mode": "stream",            # stream: vLLM's engine gets all problems, finished ones saved every
                                      # flush_seconds (the GPU never waits for a chunk's slowest answer);
                                      # chunks: LLM.chat per chunk_problems (fallback, ~4x slower in the smoke run)
