@@ -576,7 +576,12 @@ def rates(cfg: dict, stage: str) -> dict | None:
     tp = stage_dir(cfg, stage) / "throughput.jsonl"
     if not tp.exists():
         return None
-    recs = [json.loads(line) for line in open(tp) if line.strip()]
+    recs = []
+    for line in open(tp, errors="replace"):   # skip lines damaged by concurrent appends over NFS
+        try:
+            recs.append(json.loads(line))
+        except ValueError:
+            pass
     recs = [r for r in recs if not r.get("fake")] or recs
     here = [r for r in recs if r.get("site", cfg["site"]["name"]) == cfg["site"]["name"]] or recs
     if not here:

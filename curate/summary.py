@@ -49,7 +49,12 @@ def build(cfg: dict) -> dict:
         out["pool"] = {"problems": st.get("pool_size"), "frozen": st.get("frozen")}
     runs = workdir(cfg) / "measure" / "A" / "runs.jsonl"
     if runs.exists():
-        lines = [json.loads(x) for x in runs.read_text().splitlines() if x.strip()]
+        lines = []
+        for x in runs.read_text(errors="replace").splitlines():   # skip lines damaged by concurrent appends
+            try:
+                lines.append(json.loads(x))
+            except ValueError:
+                pass
         out["provenance"] = lines[-1] if lines else None
         out["sites"] = sorted({x.get("site") for x in lines})
     est_path = sd / "estimates.parquet"
