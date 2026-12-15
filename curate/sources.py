@@ -39,7 +39,8 @@ import re
 import time
 from pathlib import Path
 
-from .common import read_parquet, write_parquet
+from .common import norm_text, read_parquet, write_parquet
+from .near_dups import canonical
 from .config import REPO
 
 
@@ -301,6 +302,7 @@ def _code_candidates(spec: dict, rows: list[dict], counts: dict) -> list[dict]:
         meta = {m: get(r, m) for m in spec.get("meta", [])}
         meta.update(CT.describe(tests))
         out.append({"source": spec["name"], "problem": text, "statement": str(problem).strip(), "_kind": tests["kind"],
+                    "_dedup_text": canonical(str(problem)) or norm_text(text),
                     "answer": json.dumps(tests, ensure_ascii=False), "verifier": "code", "meta": meta,
                     "difficulty_raw": _difficulty(r, spec.get("difficulty") or {}),
                     "_gold": CT.solutions(r, spec.get("gold"), lang), "_wrong": CT.solutions(r, spec.get("wrong"), lang)})

@@ -72,6 +72,20 @@ def select(cfg: dict) -> dict:
         heldout_pool = random.Random(f"{cfg['seed']}-heldout-pool").sample(ok, min(int(sc["heldout_pool_size"]), len(ok)))
         held |= set(heldout_pool)
 
+    # 1c. near copies of held-out problems (another dataset's version of the same problem) stay out of training
+    # and the random baseline, so held-out scores aren't helped by training on a twin
+    blocked = set()
+    if sc.get("exclude_near_copies"):
+        from .common import instructions
+        from .near_dups import near_pairs, partners, statement_of, tokens
+
+        instrs = instructions(cfg)
+        docs = {u: tokens(statement_of(r["prompt"][0]["content"], instrs)) for u, r in pool.items()}
+        part = partners(near_pairs(docs))
+        blocked = {v for u in held for v in part.get(u, ())} - held
+        print(f"near copies of held-out problems kept out of training and the random baseline: {len(blocked)}",
+              flush=True)
+
     # 2. training set per bin
     edges, shares = sc["bin_edges"], sc["bin_shares"]
     if len(shares) != len(edges) - 1 or abs(sum(shares) - 1) > 1e-6:
@@ -85,7 +99,7 @@ def select(cfg: dict) -> dict:
 
     bins = defaultdict(list)
     for st in eligible:
-        if st["uid"] not in held:
+        if st["uid"] not in held and st["uid"] not in blocked:
             bins[bin_of(st["mean"])].append(st)
     for b in bins.values():
         b.sort(key=lambda st: -st["p_band"])
@@ -119,7 +133,7 @@ def select(cfg: dict) -> dict:
 
     # 3. random baseline of the same size
     rejected = {u for u, st in est.items() if st["status"] != "ok"}
-    base_pool = [u for u in pool if u not in held and u not in rejected]
+    base_pool = [u for u in pool if u not in held and u not in rejected and u not in blocked]
     baseline = rng.sample(base_pool, min(len(chosen), len(base_pool)))
 
     write_parquet([_with_meta(pool[st["uid"]], st, "train") for st in chosen], wd / "train.parquet")
@@ -139,7 +153,7 @@ def select(cfg: dict) -> dict:
 
     stats = {
         "eligible": len(eligible), "train": len(chosen), "heldout": len(heldout),
-        "heldout_pool": len(heldout_pool), "random_baseline": len(baseline),
+        "heldout_pool": len(heldout_pool), "random_baseline": len(baseline), "near_copies_excluded": len(blocked),
         "variant": cfg["select"].get("variant") or "", "band": list(sc["band"]), "min_signal": sc["min_signal"],
         "train_by_source": dict(Counter(st["source"] for st in chosen)),
         "train_by_bin": {f"{edges[i]:.2f}-{edges[i + 1]:.2f}": sum(bin_of(st["mean"]) == i for st in chosen)

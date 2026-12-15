@@ -181,6 +181,9 @@ DEFAULTS = {
         # Shares of the selection per posterior-mean pass-rate bin (bins: edges below). Default: even.
         "bin_edges": [0.0, 0.25, 0.5, 0.75, 1.0],
         "bin_shares": [0.25, 0.25, 0.25, 0.25],
+        # keep near copies of held-out problems (the same problem from another dataset, wrapped or marked up
+        # differently, that the pool's dedup missed) out of training and the random baseline (curate/near_dups.py)
+        "exclude_near_copies": False,
     },
     "measure": {
         # Hardware settings (GPU memory share, attention backend, eager mode, answers generated at once, time

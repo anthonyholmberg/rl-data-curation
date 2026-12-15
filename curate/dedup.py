@@ -54,7 +54,8 @@ def dedup(cands: list[dict], cfg: dict) -> tuple[list[dict], dict]:
     dropped = defaultdict(lambda: {"exact": 0, "near": 0})
     seen, first = set(), []
     for c in cands:
-        c["_norm"] = norm_text(c["problem"])
+        # code candidates compare the statement without a dataset's wrapper, starter code or markup
+        c["_norm"] = c.get("_dedup_text") or norm_text(c["problem"])
         if c["_norm"] in seen:
             dropped[c["source"]]["exact"] += 1
             continue

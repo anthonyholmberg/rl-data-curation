@@ -58,6 +58,6 @@ decontaminate:
        fields: [problem]}
 stage_a: {n: 4}
 stage_b: {n: 8, min_band_prob: 0.25}
-select: {target_size: 100, heldout_size: 32, max_source_share: 0.5}
+select: {target_size: 100, heldout_size: 32, max_source_share: 0.5, exclude_near_copies: true}
 measure: {shard_problems: 150, chunk_problems: 50}
 scaling: {sample_size: 300, answers: 32, group_sizes: [1, 2, 4, 8, 16, 32]}
