@@ -202,8 +202,13 @@ def main():
         apart = [{"right": sum(g.random() < p for _ in range(12)), "n": 12} for p in [g.choice([0.05, 0.45, 0.9]) for _ in range(400)]]
         check(spread(same) < 0.05 and spread(apart) > 0.3, f"spread: problems alike {spread(same):.3f}, apart {spread(apart):.3f}")
 
+        cfg["select"]["require_mixed"] = True
         sel = select.select(cfg)
         check(sel["train"] == 20, f"selection of 20 ({sel['train']})")
+        chosen = read_parquet(config.seldir(cfg) / "train.parquet") + read_parquet(config.seldir(cfg) / "heldout.parquet")
+        metas = [json.loads(r["extra_info"]["meta"]) for r in chosen]
+        check(all(0 < m["right"] < m["n"] for m in metas), "require_mixed: every chosen problem seen right and wrong")
+        check(sum(sel["train_by_evidence"].values()) == 20 and "unverified_eligible" in sel, "selection: evidence counts")
         report.write(cfg)
         text = (config.seldir(cfg) / "report.md").read_text()
         for part in ("## Science: answer kinds and references", "## Science: pass rates by answer kind",

@@ -189,6 +189,11 @@ def build(cfg: dict) -> str:
                   f"{len(b)} problems got {cfg['stage_b']['n']} more answers. Of those with 0 of {na} right in stage A, "
                   f"{len(zm)} of {len(z)} turned out mixed (hard but learnable); of those with {na} of {na}, "
                   f"{len(fm)} of {len(full)}.", ""]
+            if not z:
+                nz = sum(1 for e in est if e["n_a"] and e["right_a"] == 0)
+                L += [f"No problem with 0 of {na} right got stage B ({nz} had 0 of {na}): `stage_b.max_problems` was "
+                      "filled by problems already mixed in stage A, which rank first. Whether the 0-right problems are "
+                      "learnable stays unmeasured; their posteriors rest on stage A alone.", ""]
         L += report_code.estimate_lines(cfg, est)
         L += report_science.estimate_lines(cfg, est)
 
@@ -211,6 +216,14 @@ def build(cfg: dict) -> str:
         L += _table(["source", "problems", "share"],
                     [[k, v, _pct(v / max(st["train"], 1))] for k, v in sorted(st["train_by_source"].items())]) + [""]
         L += _table(["posterior pass rate", "problems"], list(st["train_by_bin"].items())) + [""]
+        if st.get("train_by_evidence"):
+            L += ["What each chosen problem's estimate rests on (`all right` / `all wrong`: never seen the other way, "
+                  "the posterior leans on the source's prior; stage B skips problems with every stage A answer right). "
+                  + ("`select.require_mixed` is on: only problems seen both right and wrong are eligible "
+                     f"({st['unverified_eligible']} eligible without it were left out)." if st.get("require_mixed") else
+                     f"{st['unverified_eligible']} eligible problems were never seen both right and wrong; "
+                     "`select.require_mixed: true` leaves them out."), ""]
+            L += _table(["measured", "problems"], sorted(st["train_by_evidence"].items())) + [""]
 
     for sj in sorted(sd.glob("scaling_C*.json"), key=lambda f: int(f.stem[9:]) if f.stem[9:].isdigit() else 0):
         from .scaling import table_lines

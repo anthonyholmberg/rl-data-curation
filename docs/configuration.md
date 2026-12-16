@@ -88,6 +88,7 @@ with the options), `unit:` (a column with the reference's unit), `kinds:` (open-
 | `select.target_size` | 8000 | size of the training set |
 | `select.bin_edges`, `bin_shares` | 4 equal bins | mix over posterior pass rate (math_v1 leans towards harder problems) |
 | `select.max_source_share` | 0.35 | no source above this share of the selection |
+| `select.require_mixed` | false | only problems with at least one right and one wrong answer measured (science_v1: true) |
 | `select.heldout_size`, `heldout_pool_size` | 256, 0 | held-out test sets: like the selection, and like the whole pool |
 | `select.variant` | "" | another selection from the same measurements (below) |
 | `audit.max_miss_rate`, `max_cut_off_rate`, `max_multi_answer_rate` | 0.25, 0.5, 0.5 | per-problem audit thresholds |

@@ -177,6 +177,7 @@ DEFAULTS = {
         "band": [0.05, 0.9],         # posterior mean pass rate
         "min_signal": 0.4,           # expected share of mixed groups of group_size answers
         "max_source_share": 0.35,    # no source above this share of the selection
+        "require_mixed": False,      # only problems with at least one right and one wrong answer measured
         # Shares of the selection per posterior-mean pass-rate bin (bins: edges below). Default: even.
         "bin_edges": [0.0, 0.25, 0.5, 0.75, 1.0],
         "bin_shares": [0.25, 0.25, 0.25, 0.25],

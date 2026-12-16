@@ -39,6 +39,19 @@ GSM8K = [  # (answer, reference, expected score)
     ("#### 12 apples and 3 pears", "12", 0), ("The answer is: 23/3", "3", 0), ("so \\boxed{.06} dollars", "6", 0),
 ]
 SCIENCE = [  # (answer, reference, expected score), default settings (2%, rounding allowance, units converted)
+    # v3.7: a substance after the unit is a label ("g Al" was read as g·A·L, "g H2" as gram-henry²)
+    ("\\boxed{53.00 \\text{ g}}", "52.9 g Al", 1), ("\\boxed{52.9 \\text{ g Al}}", "52.9 g Al", 1),
+    ("\\boxed{2.5 \\text{ mol}}", "2.5 mol O2", 1), ("\\boxed{2.5 \\text{ mol O}_2}", "2.5 mol O2", 1),
+    ("\\boxed{4.0 \\text{ g}}", "4.0 g H2", 1), ("\\boxed{12 \\text{ g}}", "12 g C", 1),
+    ("\\boxed{12 \\text{ C}}", "12 g C", 0), ("\\boxed{0.10 \\text{ M}}", "0.1 M HCl", 1),
+    ("\\boxed{-890 \\text{ kJ/mol}}", "-890 kJ/mol CH4", 1), ("\\boxed{1.2 \\text{ atm}}", "1.2 atm N2", 1),
+    ("\\boxed{2 \\text{ mol}}", "2 mol e-", 1), ("\\boxed{8.31 \\text{ J/(mol K)}}", "8.31 J/mol K", 1),
+    ("\\boxed{8.31 \\text{ J/mol}}", "8.31 J/mol K", 0),
+    # mm Hg with a space, mm of Hg, cm H2O; J/g C is per degree Celsius, not per coulomb
+    ("\\boxed{101.3 \\text{ kPa}}", "760 mm Hg", 1), ("\\boxed{760 \\text{ mmHg}}", "760 mm of Hg", 1),
+    ("\\boxed{1 \\text{ atm}}", "29.92 in Hg", 1), ("\\boxed{0.981 \\text{ kPa}}", "10 cm H2O", 1),
+    ("\\boxed{4.18 \\text{ J/(g K)}}", "4.18 J/g C", 1), ("\\boxed{4.18 \\text{ J/g}^\\circ\\text{C}}", "4.18 J/g C", 1),
+    ("\\boxed{4.18 \\text{ J/(g C)}}", "4180 J/kg K", 1),
     ("So \\boxed{3.2 \\text{ m/s}}.", "3.2 m/s", 1), ("\\boxed{320 \\text{ cm/s}}", "3.2 m/s", 1),
     ("\\boxed{3.2}", "3.2 m/s", 1), ("\\boxed{4.0 m/s}", "3.2 m/s", 0), ("\\boxed{3.2 \\text{ s}}", "3.2 m/s", 0),
     ("\\boxed{3.24 N}", "3.2N", 1), ("\\boxed{3.27 N}", "3.2N", 0), ("\\boxed{3.25 N}", "3.2N", 1), ("\\boxed{3.3 N}", "3.2N", 0),

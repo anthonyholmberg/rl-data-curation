@@ -1,6 +1,8 @@
 """Stage `select` (CPU): the training set, a held-out set and a random baseline, from estimates.parquet.
 
-Eligible: audit status ok, posterior mean pass rate within select.band, signal >= select.min_signal.
+Eligible: audit status ok, posterior mean pass rate within select.band, signal >= select.min_signal; with
+select.require_mixed, also at least one right and one wrong answer measured (stage B skips problems with every
+stage A answer right, so without it such a problem can be chosen on 4 answers and the source's prior alone).
   1. held-out: select.heldout_size eligible problems, spread over sources -> heldout.parquet (in-distribution
      test set for comparison runs; never trained on)
   2. training set: select.target_size problems, filled per pass-rate bin (bin_edges / bin_shares), no source
@@ -46,6 +48,9 @@ def select(cfg: dict) -> dict:
     rng = random.Random(cfg["seed"])
     eligible = [st for st in est.values() if st["status"] == "ok" and st["mean"] is not None
                 and lo <= st["mean"] <= hi and st["signal"] >= sc["min_signal"]]
+    unverified = [st for st in eligible if st["right"] in (0, st["n"])]
+    if sc.get("require_mixed"):
+        eligible = [st for st in eligible if 0 < st["right"] < st["n"]]
     rng.shuffle(eligible)
 
     # 1. held-out, round robin over sources
@@ -143,7 +148,11 @@ def select(cfg: dict) -> dict:
                            "random_baseline": expected_mixed(baseline),
                            "heldout_pool": expected_mixed(heldout_pool),
                            "measured_pool": expected_mixed(list(est))},
-        "group_size": g,
+        "group_size": g, "require_mixed": bool(sc.get("require_mixed")),
+        "unverified_eligible": len(unverified),
+        "train_by_evidence": dict(Counter(
+            f"{st['n']} answers, " + ("all wrong" if st["right"] == 0 else "all right" if st["right"] == st["n"] else "mixed")
+            for st in chosen)),
         "mean_tokens_train": (sum(st["mean_tokens"] for st in chosen) / len(chosen)) if chosen else None,
     }
     write_json(stats, wd / "selection_stats.json")

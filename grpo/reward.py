@@ -217,7 +217,9 @@ _UNITS = {
     "M": (1e3, _dims(m=-3, mol=1), True), "cal": (4.184, _ENERGY, True), "Cal": (4184.0, _ENERGY, False),
     "Wh": (3600.0, _ENERGY, True), "bar": (1e5, _PRESSURE, True), "atm": (101325.0, _PRESSURE, False),
     "Torr": (133.322368, _PRESSURE, False), "torr": (133.322368, _PRESSURE, False),
-    "mmHg": (133.322387, _PRESSURE, False), "psi": (6894.757, _PRESSURE, False),
+    "mmHg": (133.322387, _PRESSURE, False), "cmHg": (1333.22387, _PRESSURE, False),
+    "inHg": (3386.389, _PRESSURE, False), "mmWC": (9.80665, _PRESSURE, False),
+    "cmWC": (98.0665, _PRESSURE, False), "inWC": (249.08891, _PRESSURE, False), "psi": (6894.757, _PRESSURE, False),
     "min": (60.0, _dims(s=1), False), "h": (3600.0, _dims(s=1), False), "hr": (3600.0, _dims(s=1), False),
     "day": (86400.0, _dims(s=1), False), "wk": (604800.0, _dims(s=1), False),
     "yr": (3.15576e7, _dims(s=1), False), "Å": (1e-10, _dims(m=1), False),
@@ -299,6 +301,9 @@ def _sci_clean(s: str) -> str:
 def _unit_words(u: str) -> str:
     """Spelled-out units in symbols: "degrees Celsius" -> °C, "square meters" -> m^2, "foot-pounds" -> ftlbf,
     "J per mol" -> J/mol, "g of NaCl" -> g."""
+    u = re.sub(r"\b(mm|cm|in)(?:ch(?:es)?)?\s*(?:of\s+)?(?:Hg|mercury)\b", r"\1Hg", u)        # "mm Hg", "mm of Hg"
+    u = re.sub(r"\b(mm|cm|in)(?:ch(?:es)?)?\s*(?:of\s+)?(?:H\s*_?\s*[{(]?2[})]?\s*O|water)\b", r"\1WC", u)   # "cm H2O": water column
+    u = re.sub(r"\b(k?g)\s*[·*.]?\s*°?\s*C\b", r"\1 °C", u)   # "J/g C", "J/g°C": per degree, not per coulomb
     u = re.split(r"\s+of\s+|\s+in\s+the\s+|\s+for\s+|\s+at\s+", u, maxsplit=1)[0]
     u = re.sub(r"(?:°|\b(?:deg|degree)s?)\s*(?:c\b|celsius|celcius|centigrade)", "°C", u, flags=re.I)
     u = re.sub(r"(?:°|\b(?:deg|degree)s?)\s*(?:f\b|fahrenheit)", "°F", u, flags=re.I)
@@ -515,6 +520,46 @@ def _eval_numeric(expr: str):
         return None
 
 
+_ELEMENTS = set("""H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br
+Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re
+Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr""".split())
+_FORMULA = re.compile(r"((?:[A-Z][a-z]?\d*|\((?:[A-Z][a-z]?\d*)+\)\d*)+)(?:\d?[+-])?(?:\((?:aq|s|l|g)\))?")
+_ELECTRON = re.compile(r"(?:e[-−⁻]|electrons?)")
+
+
+def _chem_dims(*pairs):
+    return {_dims(**d) for d in pairs}
+
+
+# what a substance can follow: "52.9 g Al", "0.1 M HCl", "2.5 mol O2", "1.2 atm N2", "-890 kJ/mol CH4"
+_SUBSTANCE_BASES = _chem_dims({}, dict(kg=1), dict(mol=1), dict(m=3), dict(m=-3, mol=1), dict(m=-3, kg=1),
+                              dict(kg=1, mol=-1), dict(kg=-1, mol=1), dict(m=-1, kg=1, s=-2),
+                              dict(m=2, kg=1, s=-2, mol=-1), dict(m=2, kg=1, s=-2))
+# a lone symbol that is also a unit ("g C" but "kJ/mol K") counts as a substance only after a plain amount
+_SUBSTANCE_PURE = _chem_dims({}, dict(kg=1), dict(mol=1), dict(m=3))
+
+
+def _split_substance(rest: str):
+    """("g", "Al") for "g Al": a chemical formula (or e-) written after the unit names the substance and is not part
+    of the unit; read as units, "g Al" would be g·A·L and "g H2" gram-henry². (rest, None) when there is none."""
+    r = re.sub(r"\s*_\s*\{?\s*(\d+)\s*\}?", r"\1", rest)
+    r = re.sub(r"\^\s*\{?\s*(\d*[+-])\s*\}?", r"\1", r).strip()
+    parts = r.rsplit(None, 1)
+    if len(parts) != 2:
+        return rest, None
+    base, last = parts
+    m = _FORMULA.fullmatch(last)
+    is_formula = bool(m) and all(el in _ELEMENTS for el in re.findall(r"[A-Z][a-z]?", m.group(1)))
+    if not is_formula and not _ELECTRON.fullmatch(last):
+        return rest, None
+    pb = _parse_unit(base)
+    if pb is None or pb[1] not in _SUBSTANCE_BASES or (not any(pb[1]) and pb[0] != 1.0):
+        return rest, None   # "° C" is degrees Celsius: of the dimensionless units only counts ("atoms") qualify
+    if re.fullmatch(r"[A-Z][a-z]?", last) and _parse_unit(last) is not None and pb[1] not in _SUBSTANCE_PURE:
+        return rest, None   # "kJ/mol K" is per kelvin; "g C" and "mol N2" name a substance
+    return base, last
+
+
 def sci_quantity(text: str):
     """A number with an optional unit: {"value", "unit" (text), "parsed" ((factor, dims, offset), None if the unit is
     unknown), "half_ulp" (half a unit of the last digit written, None for computed values)}, or None."""
@@ -545,16 +590,21 @@ def sci_quantity(text: str):
         rest = rest.strip()
         if not rest:
             return {"value": value, "unit": "", "parsed": (1.0, _D0, 0.0), "half_ulp": half}
+        rest = re.sub(r"\s*_\s*\{?\s*(\d+)\s*\}?(?:\s+(?=[A-Z]))?", r"\1", rest)   # H _2 O, O_2 -> H2O, O2
+        rest, subst = _split_substance(rest)
         parsed = _parse_unit(rest)
         if len(rest) <= 40 and _unit_text_ok(rest, parsed):
-            return {"value": value, "unit": rest, "parsed": parsed, "half_ulp": half}
+            out = {"value": value, "unit": rest, "parsed": parsed, "half_ulp": half}
+            if subst:
+                out["substance"] = subst
+            return out
     # computed values: \frac{\sqrt{3}}{2} m, 2\pi \times 10^{-3} s: split where the rest is a known unit
     cuts = sorted({len(s)} | {i for i in range(1, len(s)) if s[i - 1] in " })" and s[i] not in " "}, reverse=True)
     for i in cuts:
         v = _eval_numeric(s[:i])
         if v is None:
             continue
-        unit = s[i:].strip()
+        unit, _ = _split_substance(s[i:].strip())
         parsed = _parse_unit(unit)
         if unit and (parsed is None or not _unit_text_ok(unit, parsed)):
             continue

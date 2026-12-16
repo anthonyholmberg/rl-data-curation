@@ -1,5 +1,38 @@
 # Changes
 
+## v3.7.1 (Dec 2026)
+
+- docs/results/science_v1.md: the science_v1 measurement, selection and fixes.
+- **Spread estimator fixed.** It subtracted p(1-p)/n as binomial noise, but that part shrinks with the variance
+  of the true pass rates too, so the result was var(p_i)(1 - 1/n) instead of var(p_i): 25% low at 4 answers, 8%
+  at 12, and stage A (4) not comparable with smoke (12). Now checked unbiased on simulated beta-binomial problems
+  at n = 4, 12 and mixed. science_v1 stage A: wi_chemistry 0.40, wi_physics 0.33, WildSci 0.27 (v3.7 printed
+  0.30 / 0.24 / 0.20); smoke values (12 answers) rise about 9%.
+- **`select.require_mixed`** (default false; true in science_v1 and so science_v1_g16): only problems with at
+  least one right and one wrong answer measured are eligible. Stage B skips problems with every stage A answer
+  right, so the top pass-rate bin filled with them: 1183 of the g16 selection's 8000 were 4/4 problems chosen on
+  4 answers and the source prior. Bins left short are filled from the others, as before.
+- Report and selection_stats.json: what each chosen problem rests on (`12 answers, mixed`, `4 answers, all
+  right`, ...) and how many eligible problems were never seen both right and wrong.
+
+## v3.7 (Dec 2026): after the science_v1 measurement
+
+- **Reward fix: a substance after the unit is a label, not part of the unit.** `52.9 g Al` was read as g·A·L,
+  `4.0 g H2` as gram-henry², `12 g C` as gram-coulomb, `-890 kJ/mol CH4` as garbage, and `2.5 mol O2` not as a
+  quantity at all, so a right answer in plain grams or moles scored 0 (science_v1 report: `53.00 g` against
+  `52.9 g Al`, "unit mismatch"). A trailing chemical formula (real element symbols, counts, charge, state such as
+  `(aq)`) or `e-` is dropped after a mass, amount, volume, concentration, pressure, molar mass, molar energy or a
+  count. A lone symbol that is also a unit (`K`, `C`, `N`) counts as a substance only after a plain amount, so
+  `kJ/mol K` stays per kelvin. Subscripts are joined first (`mol O_2`, `H _2 O`).
+- Reward fix: `mm Hg`, `mm of Hg`, `in Hg` written apart were read as mm·henry·gram (or as millimetres), `cm H2O`
+  was unknown; added cmHg, inHg and water columns (mm/cm/in H2O). `J/g C`, `J/g°C`, `cal/g C` are per degree
+  Celsius, not per coulomb.
+- `python3 -m curate.diag_units <pool.parquet>`: counts and examples of references these fixes read differently.
+- Report: `spread` (and summary.json's `spread`) uses stage A only. Stage B goes to problems picked for being mixed
+  in stage A, so pooling A and B made the spread read too low (science_v1: wi_physics 0.23 pooled, 0.31 from stage A).
+  The pass-rate tables gain a `pass rate A` column for the same reason.
+- Report: says so when stage B measured no problem with 0 right in stage A (the cap was filled by mixed ones).
+
 ## v3.6.2 (Dec 2026)
 
 - LaTeX commands whose backslash became a control character when a dataset was written as JSON (`\text` -> tab +

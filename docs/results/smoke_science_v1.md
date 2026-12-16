@@ -30,7 +30,8 @@ questions much less. Tolerance 2% fits. One in six open answers gives no final a
 
 ## Results
 
-All answers of stages A and B. `spread`: how much the problems' true pass rates differ (variance of the measured
+All answers of stages A and B. (The spreads here are from the v3.6 estimator, about 9% low; see
+[science_v1.md](science_v1.md).) `spread`: how much the problems' true pass rates differ (variance of the measured
 rates beyond binomial noise, over p(1-p)); near 0 every problem has about the same pass rate, so a mixed group is
 luck and the selection can't tell problems apart.
 

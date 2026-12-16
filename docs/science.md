@@ -176,4 +176,4 @@ The report's science sections answer:
    answers without units: consider `units: strict` with an instruction that insists on units, or leave it.
 
 Results: [results/smoke_science_v1.md](results/smoke_science_v1.md) (Prelude 9B, Dec 2026), and the decisions
-for science_v1 that came from it.
+for science_v1 that came from it; the full campaign: [results/science_v1.md](results/science_v1.md).

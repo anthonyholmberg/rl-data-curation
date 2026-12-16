@@ -50,8 +50,21 @@ def spread(es: list[dict]) -> float | None:
     rates = [e["right"] / e["n"] for e in es]
     m = sum(rates) / len(rates)
     var = sum((x - m) ** 2 for x in rates) / (len(rates) - 1)
-    noise = sum(p * (1 - p) / e["n"] for e in es) / len(es)
-    return max(0.0, (var - noise) / (p * (1 - p)))
+    inv_n = sum(1 / e["n"] for e in es) / len(es)
+    # E[var] = var(p_i) + E[p_i (1 - p_i)] / n = var(p_i) (1 - 1/n) + p(1-p) / n: the binomial part shrinks with
+    # var(p_i) too, so subtracting p(1-p)/n alone leaves var(p_i) (1 - 1/n) (v3.7 read 25% low at n = 4, 8% at 12)
+    return max(0.0, (var - p * (1 - p) * inv_n) / (p * (1 - p) * (1 - inv_n))) if inv_n < 1 else None
+
+
+def spread_a(es: list[dict]) -> float | None:
+    """spread() of the stage A answers only. Stage B goes to problems picked for being mixed in stage A, so their
+    stage A counts are not a random sample: pooling A and B shrinks the variance and the spread reads too low."""
+    return spread([{"right": e["right_a"], "n": e["n_a"]} for e in es if e.get("n_a")])
+
+
+def _pass_a(es: list[dict]) -> str:
+    n = sum(e.get("n_a") or 0 for e in es)
+    return f"{sum(e.get('right_a') or 0 for e in es) / n:.2f}" if n else ""
 
 
 def _fmt(x, f="{:.2f}"):
@@ -91,11 +104,12 @@ def estimate_lines(cfg: dict, est: list[dict]) -> list[str]:
         return []
     g = cfg["target"]["group_size"]
     L = ["## Science: pass rates by answer kind", "",
-         f"All answers of stages A and B. `E[mixed@{g}]` for multiple choice is chance-corrected (the knowledge part "
-         "of the pass rate, see below), `raw` is without the correction. `no final answer`: complete answers without a "
-         "final answer. `spread`: how much the problems' true pass rates differ (0: all alike, a mixed group is "
-         "luck; open problems with real signal: 0.3-0.5). If one kind gives much more signal per problem, weight the "
-         "next campaign towards it.", ""]
+         f"`pass rate A` and `spread` use stage A only (every problem, 4 answers each); the other columns all answers "
+         "of stages A and B, so `pass rate` leans towards the problems stage B picked. `E[mixed@{g}]` for multiple "
+         "choice is chance-corrected (the knowledge part of the pass rate, see below), `raw` is without the correction. "
+         "`no final answer`: complete answers without a final answer. `spread`: how much the problems' true pass rates "
+         "differ (0: all alike, a mixed group is luck; open problems with real signal: 0.3-0.5). If one kind gives "
+         "much more signal per problem, weight the next campaign towards it.", ""]
     by = defaultdict(list)
     for e in sci:
         by[e.get("answer_kind") or "?"].append(e)
@@ -103,21 +117,22 @@ def estimate_lines(cfg: dict, est: list[dict]) -> list[str]:
     for k, es in sorted(by.items(), key=lambda x: (x[0].startswith("mc"), x[0])):
         n = sum(e["n"] for e in es)
         raw = [e["signal_raw"] for e in es if e.get("signal_raw") is not None]
-        rows.append([k, len(es), f"{sum(e['right'] for e in es) / n:.2f}", f"{sum(_mixed(e['right'], e['n']) for e in es) / len(es):.0%}",
+        rows.append([k, len(es), _pass_a(es), f"{sum(e['right'] for e in es) / n:.2f}",
+                     f"{sum(_mixed(e['right'], e['n']) for e in es) / len(es):.0%}",
                      f"{sum(e['signal'] for e in es) / len(es):.2f}", f"{sum(raw) / len(raw):.2f}" if raw else "",
-                     _fmt(spread(es)), f"{sum(e['mean_tokens'] for e in es) / len(es):.0f}",
+                     _fmt(spread_a(es)), f"{sum(e['mean_tokens'] for e in es) / len(es):.0f}",
                      f"{sum(e['cut_off'] for e in es) / n:.1%}",
                      f"{sum(e.get('no_final') or 0 for e in es) / n:.1%}" if es[0].get("verifier") == "science" else ""])
-    L += _table(["kind", "problems", "pass rate", "mixed", f"E[mixed@{g}]", "raw", "spread", "mean tokens", "cut off",
+    L += _table(["kind", "problems", "pass rate A", "pass rate", "mixed", f"E[mixed@{g}]", "raw", "spread", "mean tokens", "cut off",
                  "no final answer"], rows) + [""]
     L += ["Per source:", ""]
     rows = []
     for s in sorted({e["source"] for e in sci}):
         es = [e for e in sci if e["source"] == s]
         n = sum(e["n"] for e in es)
-        rows.append([s, len(es), f"{sum(e['right'] for e in es) / n:.2f}", f"{sum(e['signal'] for e in es) / len(es):.2f}",
-                     _fmt(spread(es))])
-    L += _table(["source", "problems", "pass rate", f"E[mixed@{g}]", "spread"], rows) + [""]
+        rows.append([s, len(es), _pass_a(es), f"{sum(e['right'] for e in es) / n:.2f}",
+                     f"{sum(e['signal'] for e in es) / len(es):.2f}", _fmt(spread_a(es))])
+    L += _table(["source", "problems", "pass rate A", "pass rate", f"E[mixed@{g}]", "spread"], rows) + [""]
     pairs = Counter((e["source"], e.get("answer_kind") or "?") for e in sci)
     if len({s for s, _ in pairs}) < len(pairs):
         L += ["Per source and kind:", ""]
@@ -248,7 +263,7 @@ def summary_metrics(es: list[dict]) -> dict:
                     "sci_near_miss": sum(e.get("possible_misses") or 0 for e in sci) / n})
         for t in (0.01, 0.05):
             out[f"sci_pass_tol_{t}"] = (sum(json.loads(e["tol_right"]).get(str(t), 0) for e in q) / nq) if nq else None
-    out["spread"] = spread([e for e in es if e.get("verifier") in ("science", "mcqa")]) if (sci or any(
+    out["spread"] = spread_a([e for e in es if e.get("verifier") in ("science", "mcqa")]) if (sci or any(
         e.get("verifier") == "mcqa" for e in es)) else None
     mc = [e for e in es if e.get("verifier") == "mcqa" and e["n"]]
     if mc:
