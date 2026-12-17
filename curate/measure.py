@@ -101,9 +101,7 @@ def stage_items(cfg: dict, stage: str) -> list[dict]:
         if not plan.exists():
             how = "plan-b <config>` after stage A" if stage == "B" else f"plan-c <config> --answers {stage[1:]}`"
             raise SystemExit(f"no {plan}: run `bin/curate {how}")
-        # a problem the pool no longer has (rebuilt since the plan, e.g. with better dedup) is skipped
-        items = [{"uid": p["uid"], "row": pool[p["uid"]], "n": int(p["n"])} for p in read_parquet(plan)
-                 if int(p["n"]) > 0 and p["uid"] in pool]
+        items = [{"uid": p["uid"], "row": pool[p["uid"]], "n": int(p["n"])} for p in read_parquet(plan) if int(p["n"]) > 0]
     else:
         raise SystemExit(f"unknown stage {stage!r} (A, B, or C<answers> such as C32)")
     return sorted(items, key=lambda x: x["uid"])
@@ -578,12 +576,7 @@ def rates(cfg: dict, stage: str) -> dict | None:
     tp = stage_dir(cfg, stage) / "throughput.jsonl"
     if not tp.exists():
         return None
-    recs = []
-    for line in open(tp, errors="replace"):   # skip lines damaged by concurrent appends over NFS
-        try:
-            recs.append(json.loads(line))
-        except ValueError:
-            pass
+    recs = [json.loads(line) for line in open(tp) if line.strip()]
     recs = [r for r in recs if not r.get("fake")] or recs
     here = [r for r in recs if r.get("site", cfg["site"]["name"]) == cfg["site"]["name"]] or recs
     if not here:
@@ -640,18 +633,18 @@ def compact(cfg: dict, stage: str) -> None:
     print(f"stage {stage}: merged {len(files)} files into {out.name} ({len(records)} problems)")
 
 
-def stage_shards(cfg: dict, stage: str, max_tasks: int = 1) -> tuple[int, int]:
-    """(tasks to submit, problems still to measure) for a stage: at most measure.shard_problems problems per task,
-    and a small stage (a group-size check, a stage's remainder) still spread over the max_tasks tasks that run at
-    once, as long as each gets at least measure.min_shard_problems."""
+def stage_shards(cfg: dict, stage: str) -> tuple[int, int]:
+    """(tasks to submit, problems still to measure) for a stage."""
     items = stage_items(cfg, stage)
     done = done_uids(cfg, stage)
-    left = sum(1 for x in items if x["uid"] not in done)
-    if not left:
-        return 0, 0
-    shards = -(-left // int(cfg["measure"]["shard_problems"]))
-    spread = min(int(max_tasks), left // max(1, int(cfg["measure"].get("min_shard_problems", 50))))
-    return max(1, shards, spread), left
+    todo = [x for x in items if x["uid"] not in done]
+    left = len(todo)
+    per = int(cfg["measure"]["shard_problems"])
+    # sized by answers too: shard_problems is meant for stage A's 4 answers, and a stage C32 problem needs up to 28
+    # (v3.7.1 put science_v1's 2000 C32 problems in one task, which hit the 6 h limit with 3 nodes free)
+    by_answers = -(-sum(x["n"] for x in todo) // (per * cfg["stage_a"]["n"]))
+    shards = max(1, -(-left // per), by_answers) if left else 0
+    return shards, left
 
 
 def rescore(cfg: dict, stage: str) -> None:

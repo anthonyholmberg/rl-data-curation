@@ -1,33 +1,10 @@
 # Changes
 
-## v3.8 (Dec 2026): from the code_v1 run
+## v3.7.2 (Dec 2026)
 
-Made alongside the science work (v3.3-v3.7) while code_v1 ran on the GB10s, merged here. Nothing changes for
-math or science campaigns unless they turn the new options on.
-
-- **`bin/run-campaign`**: a campaign end to end with nobody at the keyboard (overnight runs): the pool if
-  missing, stage A, plan-b, stage B, estimate/select/report for the campaign and its `--variant` configs,
-  optionally a group-size check (`--c-stage 32`). It waits for each stage's Slurm jobs, resubmits a stage that
-  ended incomplete up to `--tries` times, stops with a `STOPPED:` line in its log on any failure, and skips
-  finished steps when run again. Covered by tests/simulate_gb10.sh.
-- **Stats logs shared over NFS:** tasks on several GB10s append to measure/<stage>/throughput.jsonl and
-  runs.jsonl at once, which can garble a line; `status`, `estimate` and `report` crashed on it. Unreadable
-  lines are now skipped (one task's speed record lost, nothing else: answers are in separate files).
-- **Small stages use every GPU:** a stage with fewer problems than `measure.shard_problems` (a group-size check,
-  a stage's remainder) went to one task; it now spreads over the site's concurrent tasks, each with at least
-  `measure.min_shard_problems` (50).
-- **Code dedup sees through dataset wrappers** (`curate/near_dups.py`): code statements are compared without
-  PrimeIntellect's own instruction, starter code and math markup. In code_v1, ~1,040 PrimeIntellect problems
-  were TACO problems in that wrapper; after the fix the pool went from 12,790 to 11,973. Problem texts and uids
-  don't change, so existing measurements stay valid after a re-pool.
-- **`select.exclude_near_copies`** (default off; on in code_v1, code_v1_g16, smoke_code): near copies of
-  held-out problems stay out of training and the random baseline (`near_copies_excluded` in
-  selection_stats.json). In code_v1, 20% of the G = 8 held-out problems had a twin in training; now none.
-- **`tools/check_code_selection.py`**: duplicates the pool's dedup missed (within and across sources, and
-  crossing training and held-out files), and PrimeIntellect's own instruction in statements; `--write` puts
-  copies of the selection files without it in `<selection>/no_wrapper/`. Tests: tests/test_check_code_selection.py.
-- **A pool rebuilt after planning:** `status`, `submit-measure` and `run-campaign` crashed (KeyError) on a stage
-  planned before the pool was rebuilt; planned problems the pool no longer has are now skipped.
+- submit-measure sizes the array by answers as well as problems: `measure.shard_problems` is meant for stage A's
+  4 answers, so a stage C32 of 2000 problems (up to 28 answers each) went to one task and hit the 6 h time limit
+  while two nodes sat idle. Now 2000 problems x 28 answers make 7 tasks of about 1 h (3 at a time on the GB10s).
 
 ## v3.7.1 (Dec 2026)
 
